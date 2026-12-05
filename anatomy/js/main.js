@@ -87,7 +87,7 @@ layout(location=1) in uint a_id;
 layout(location=2) in vec2 a_oct;
 uniform mat4 u_vp;
 uniform vec3 u_bmin, u_scale;
-uniform highp usampler2D u_state, u_mat;
+uniform highp usampler2D u_part;   // per part: x material RGBA8 (sRGB colour + gloss), y state flags
 uniform highp sampler2D u_off;    // per part: explode offset (mm) + depth-priority level (w)
 uniform vec3 u_eye;
 uniform int u_pass;               // 0 solid, 1 ghost, 2 pick
@@ -98,8 +98,8 @@ out vec3 v_pos; out vec3 v_n; out float v_bp; out float v_q;
 flat out uvec2 v_im;              // x: part id | state flags << 16, y: material RGBA8 packed (fewer varyings: tiler bandwidth)
 void main() {
   ivec2 tc = ivec2(int(a_id & 63u), int(a_id >> 6));
-  uint st = texelFetch(u_state, tc, 0).r;
-  uint mode = st & 3u;
+  uvec2 pt = texelFetch(u_part, tc, 0).xy;
+  uint st = pt.y, mode = st & 3u;
   bool on = (u_pass == 1) ? (mode == 2u) : (mode == 1u);
   if (u_pass == 2 && (st & 16u) != 0u) on = false;   // not pickable (hair while body painting)
   if (!on) { gl_Position = vec4(0.0, 0.0, 2.0, 1.0); return; }   // outside clip volume -> culled
@@ -112,12 +112,11 @@ void main() {
   vec2 e = a_oct * (1.0 / 32767.0);
   vec3 n = vec3(e, 1.0 - abs(e.x) - abs(e.y));
   if (n.z < 0.0) n.xy = (1.0 - abs(n.yx)) * vec2(n.x >= 0.0 ? 1.0 : -1.0, n.y >= 0.0 ? 1.0 : -1.0);
-  uvec4 mt = texelFetch(u_mat, tc, 0);
   v_n = n; v_pos = p;
   int vi = u_vbase + gl_VertexID;
   v_bp = (u_bpOn == 1 && u_pass == 0) ? texelFetch(u_bp, ivec2(vi & 2047, vi >> 11), 0).r : 1e9;
   v_q = dot(p - u_bpC, p - u_bpC);
-  v_im = uvec2(a_id | (st << 16), mt.r | (mt.g << 8) | (mt.b << 16) | (mt.a << 24));
+  v_im = uvec2(a_id | (st << 16), pt.x);
   gl_Position = u_vp * vec4(p, 1.0);
 }`;
 
@@ -410,12 +409,10 @@ function makeUTex(ifmt) {
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
   return t;
 }
-const matTex = makeUTex(gl.RGBA8UI);
-const stateTex = makeUTex(gl.R8UI);
+const partTex = makeUTex(gl.RG32UI);
+const partData = new Uint32Array(4096 * 2);   // per part: material, state (uploadState)
 const stateBytes = new Uint8Array(4096);
-// Explode: parts move away from the centre of a set, each along the line from that centre to its own box centre
-// (offset = that vector x 1.5 x amount). The set is the selection (2+ parts) when the slider moves, else the whole body;
-// it stays while selecting / deselecting (moving the slider again re-targets). Offsets: RGBA32F texel per part.
+// Explode offsets (see setExplode): RGBA32F texel per part.
 const offTex = gl.createTexture();
 gl.bindTexture(gl.TEXTURE_2D, offTex);
 gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA32F, 64, 64);
@@ -424,7 +421,7 @@ const explode = { k: 0, c: [0, 0, 0], off: new Float32Array(4096 * 4) };   // c:
 
 // ------------------------------------------------------------------ app state
 let META, meshes, cats, NM;
-const chunksGL = [];          // {vao, count}
+const chunksGL = [];          // per block: {vaos, counts (per LOD), capVao, capN, itype, cat, m0, m1, b, vbase}
 let loadedTris = 0;
 const catMode = [];           // per category: 0 hidden, 1 solid, 2 ghost
 let hiddenMesh;               // Uint8Array
@@ -525,10 +522,15 @@ function resize() {
   }
 }
 
-function setSceneUniforms(pass) {
+// Draw the scene with pass 0 solid, 1 x-ray ghosts, 2 ids. Back faces are culled except for solid / ids in
+// cross-section, where they make the cut faces.
+function drawScene(pass, vp) {
   scene = clip.on ? sceneC : sceneN;
   const u = scene.u;
   gl.useProgram(scene.p);
+  gl.uniformMatrix4fv(u.u_vp, false, vp);
+  gl.uniform3fv(u.u_bmin, META.bmin);
+  gl.uniform3fv(u.u_scale, META.scale);
   if (clip.on) gl.uniform4fv(u.u_clip, clip.eq);
   gl.uniform1i(u.u_pass, pass);
   gl.uniform3fv(u.u_eye, cam.eye);
@@ -539,10 +541,8 @@ function setSceneUniforms(pass) {
   gl.uniform3fv(u.u_fill, fill);
   gl.uniform1f(u.u_exposure, 1.05);
   gl.uniform3f(u.u_selColor, 0.25, 0.72, 1.0);
-  gl.uniform1i(u.u_state, 0);
-  gl.uniform1i(u.u_mat, 1);
-  gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, stateTex);
-  gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, matTex);
+  gl.uniform1i(u.u_part, 0);
+  gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, partTex);
   gl.uniform1i(u.u_off, 3);
   gl.activeTexture(gl.TEXTURE3); gl.bindTexture(gl.TEXTURE_2D, offTex);
   gl.uniform1i(u.u_bpOn, bp.ok ? 1 : 0);
@@ -554,6 +554,9 @@ function setSceneUniforms(pass) {
     gl.uniform4f(u.u_bpCol, c[0] / 255, c[1] / 255, c[2] / 255, bp.alpha);
     gl.uniform3fv(u.u_bpC, bp.c0);
   }
+  if (pass === 1 || !clip.on) gl.enable(gl.CULL_FACE);
+  drawChunks(pass, vp);
+  gl.disable(gl.CULL_FACE);
 }
 // frustum planes (Gribb-Hartmann) from a view-projection matrix
 function frustumPlanes(m) {
@@ -601,6 +604,13 @@ function drawChunks(pass, vp) {
     gl.bindVertexArray(c.vaos[L]);
     gl.drawElements(gl.TRIANGLES, c.counts[L], c.itype, 0);
     calls++; tris += c.counts[L] / 3;
+    if (clip.on && c.capN && pass !== 1) {   // hole caps close open parts for the cut face; only their inner side (seen
+      gl.enable(gl.CULL_FACE); gl.cullFace(gl.FRONT);   // through the cut) is drawn, never a lid from outside
+      gl.bindVertexArray(c.capVao);
+      gl.drawElements(gl.TRIANGLES, c.capN, c.itype, 0);
+      gl.cullFace(gl.BACK); gl.disable(gl.CULL_FACE);
+      calls++; tris += c.capN / 3;
+    }
   }
   gl.bindVertexArray(null);
   if (pass !== 2) lastDrawStats = pass === 0 ? { calls, tris } : { calls: lastDrawStats.calls + calls, tris: lastDrawStats.tris + tris };
@@ -670,13 +680,7 @@ function render() {
   gl.enable(gl.SCISSOR_TEST); gl.scissor(0, 0, W, H);
   gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
   gl.disable(gl.SCISSOR_TEST);
-  setSceneUniforms(0);
-  gl.uniformMatrix4fv(scene.u.u_vp, false, cam.vp);
-  gl.uniform3fv(scene.u.u_bmin, META.bmin);
-  gl.uniform3fv(scene.u.u_scale, META.scale);
-  if (!clip.on) gl.enable(gl.CULL_FACE);   // cross-section: back faces make the cut faces
-  drawChunks(0, cam.vp);
-  gl.disable(gl.CULL_FACE);
+  drawScene(0, cam.vp);
   drawPaint();
   const [rx, ry, rw, rh] = sceneRect(W, H);
 
@@ -688,6 +692,7 @@ function render() {
   gl.bindFramebuffer(gl.READ_FRAMEBUFFER, RT.msFbo);
   gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, RT.resFbo);
   if (rw > 0) gl.blitFramebuffer(rx, ry, rx + rw, ry + rh, rx, ry, rx + rw, ry + rh, gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT, gl.NEAREST);
+  gl.invalidateFramebuffer(gl.READ_FRAMEBUFFER, [gl.COLOR_ATTACHMENT0, gl.DEPTH_STENCIL_ATTACHMENT]);   // tilers: no MSAA store
   gl.bindFramebuffer(gl.READ_FRAMEBUFFER, null);
   gl.disable(gl.DEPTH_TEST); gl.disable(gl.CULL_FACE);
 
@@ -727,14 +732,14 @@ function render() {
     gl.disable(gl.SCISSOR_TEST);
   }
 
-  // 4. composite to canvas (writes depth for the ghost pass); outside the scene rect: plain background
+  // 4. composite to canvas (with x-ray ghosts: writes depth for their pass); outside the scene rect: plain background
   gl.bindFramebuffer(gl.FRAMEBUFFER, null);
   gl.viewport(0, 0, CW, CH);
   gl.clearColor(themeBg[0], themeBg[1], themeBg[2], 1); gl.depthMask(true);
-  gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+  gl.clear(anyGhost ? gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT : gl.COLOR_BUFFER_BIT);
   gl.enable(gl.SCISSOR_TEST);
   gl.scissor(Math.floor(rx / rs), Math.floor(ry / rs), Math.ceil(rw / rs) + 1, Math.ceil(rh / rs) + 1);
-  gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.ALWAYS); gl.depthMask(true);
+  if (anyGhost) { gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.ALWAYS); }
   gl.useProgram(compProg.p);
   gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, RT.colorTex);
   gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, RT.aoTex);
@@ -753,15 +758,10 @@ function render() {
 
   // 5. x-ray ghosts
   if (anyGhost) {
-    gl.enable(gl.CULL_FACE);
     gl.depthFunc(gl.LESS); gl.depthMask(false);
     gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
-    setSceneUniforms(1);
-    gl.uniformMatrix4fv(scene.u.u_vp, false, cam.vp);
-    gl.uniform3fv(scene.u.u_bmin, META.bmin);
-    gl.uniform3fv(scene.u.u_scale, META.scale);
-    drawChunks(1, cam.vp);
-    gl.disable(gl.BLEND); gl.depthMask(true); gl.disable(gl.CULL_FACE);
+    drawScene(1, cam.vp);
+    gl.disable(gl.BLEND); gl.depthMask(true);
   }
   gl.depthFunc(gl.LESS);
   if (q) { gl.endQuery(timerExt.TIME_ELAPSED_EXT); pendingQuery = q; }
@@ -773,17 +773,18 @@ function pollQuery() {
   gl.deleteQuery(pendingQuery); pendingQuery = null;
   updateStats();
 }
-function updateStats() {
+let visCount = 0, statsT = 0, statsHtml = '';
+function updateStats() {   // at most 4x a second, and only when the text changed (a DOM write per frame costs layout)
+  const now = performance.now();
+  if (rafPending && now - statsT < 250) return;
+  statsT = now;
   let fps = 0;
   if (frameTimes.length > 10) fps = (frameTimes.length - 1) * 1000 / (frameTimes[frameTimes.length - 1] - frameTimes[0]);
-  const vis = countVisible();
-  $('#stats').innerHTML =
-    `${(loadedTris / 1e6).toFixed(2)} M tris · ${vis} parts · ${(lastDrawStats.tris / 1e6).toFixed(2)} M drawn in ${lastDrawStats.calls} calls<br>` +
+  const h = `${(loadedTris / 1e6).toFixed(2)} M tris · ${visCount} parts · ${(lastDrawStats.tris / 1e6).toFixed(2)} M drawn in ${lastDrawStats.calls} calls<br>` +
     (timerExt ? `GPU ${gpuMs.toFixed(2)} ms · ` : '') + (fps && rafPending ? `${fps.toFixed(0)} fps · ` : '') +
     `${canvas.width}×${canvas.height} · MSAA ${MSAA}×`;
+  if (h !== statsHtml) $('#stats').innerHTML = statsHtml = h;
 }
-let visCount = 0;
-function countVisible() { return visCount; }
 
 // ------------------------------------------------------------------ picking
 // 1x1 pick-matrix render into two targets (id+distance, surface normal); async PBO + fence readback.
@@ -804,6 +805,37 @@ function nextPick() {
   if (!q) return;
   doPick(q.cx, q.cy, q.resolve);
 }
+// Render ids into fb (two targets: id + distance, normal) over w x h, read both back through pbo without stalling,
+// then done(out): w*h*4 bytes of target 0 followed by target 1.
+function idRender(fb, pbo, w, h, vp, out, done) {
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+  gl.viewport(0, 0, w, h);
+  gl.clearColor(0, 0, 0, 0);
+  gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LESS); gl.depthMask(true); gl.disable(gl.BLEND);
+  gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+  drawScene(2, vp);
+  gl.bindBuffer(gl.PIXEL_PACK_BUFFER, pbo);
+  for (let i = 0; i < 2; i++) { gl.readBuffer(gl.COLOR_ATTACHMENT0 + i); gl.readPixels(0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, i * w * h * 4); }
+  gl.readBuffer(gl.COLOR_ATTACHMENT0);
+  gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+  gl.flush();
+  const poll = () => {
+    if (gl.clientWaitSync(sync, 0, 0) === gl.TIMEOUT_EXPIRED) { setTimeout(poll, 1); return; }
+    gl.deleteSync(sync);
+    gl.bindBuffer(gl.PIXEL_PACK_BUFFER, pbo);
+    gl.getBufferSubData(gl.PIXEL_PACK_BUFFER, 0, out);
+    gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
+    done(out);
+  };
+  poll();
+}
+// one id-render texel: A[o..o+3] from target 0, A[o+B..] from target 1 -> {id, d (distance), normal}
+function idAt(A, o, B, far) {
+  return { id: (A[o] | (A[o + 1] << 8)) - 1, d: (A[B + o + 3] | (A[o + 2] << 8) | (A[o + 3] << 16)) / 16777215 * far,
+    normal: V3.norm([A[B + o] / 127.5 - 1, A[B + o + 1] / 127.5 - 1, A[B + o + 2] / 127.5 - 1]) };
+}
 function doPick(cx, cy, resolve) {
   if (!META || !chunksGL.length) { resolve(null); nextPick(); return; }
   pickBusy = true;
@@ -814,46 +846,13 @@ function doPick(cx, cy, resolve) {
   const pm = new Float32Array(16);
   pm[0] = W; pm[5] = H; pm[10] = 1; pm[15] = 1; pm[12] = -W * nx; pm[13] = -H * ny;
   const vp = mat4Mul(pm, cam.vp);
-  gl.bindFramebuffer(gl.FRAMEBUFFER, pickFbo);
-  gl.viewport(0, 0, 1, 1);
-  gl.clearColor(0, 0, 0, 0);
-  gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LESS); gl.depthMask(true); gl.disable(gl.BLEND);
-  gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
-  setSceneUniforms(2);
-  gl.uniformMatrix4fv(scene.u.u_vp, false, vp);
-  gl.uniform3fv(scene.u.u_bmin, META.bmin);
-  gl.uniform3fv(scene.u.u_scale, META.scale);
-  if (!clip.on) gl.enable(gl.CULL_FACE);   // cross-section: back faces make the cut faces
-  drawChunks(2, vp);
-  gl.disable(gl.CULL_FACE);
-  gl.bindBuffer(gl.PIXEL_PACK_BUFFER, pickPbo);
-  gl.readBuffer(gl.COLOR_ATTACHMENT0);
-  gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, 0);
-  gl.readBuffer(gl.COLOR_ATTACHMENT1);
-  gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, 4);
-  gl.readBuffer(gl.COLOR_ATTACHMENT0);
-  gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
-  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-  const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
-  gl.flush();
-  const eye = cam.eye.slice(), far = cam.far;
-  const ray = rayDir(cx, cy);
-  const poll = () => {
-    const s = gl.clientWaitSync(sync, 0, 0);
-    if (s === gl.TIMEOUT_EXPIRED) { setTimeout(poll, 1); return; }
-    gl.deleteSync(sync);
-    const px = new Uint8Array(8);
-    gl.bindBuffer(gl.PIXEL_PACK_BUFFER, pickPbo);
-    gl.getBufferSubData(gl.PIXEL_PACK_BUFFER, 0, px);
-    gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
-    const id = (px[0] | (px[1] << 8)) - 1;
-    const d = (px[7] | (px[2] << 8) | (px[3] << 16)) / 16777215 * far;
-    const normal = V3.norm([px[4] / 127.5 - 1, px[5] / 127.5 - 1, px[6] / 127.5 - 1]);
+  const eye = cam.eye.slice(), far = cam.far, ray = rayDir(cx, cy);
+  idRender(pickFbo, pickPbo, 1, 1, vp, new Uint8Array(8), (px) => {
+    const { id, d, normal } = idAt(px, 0, 4, far);
     pickBusy = false;
     resolve(id < 0 ? null : { id, dist: d, point: V3.add(eye, V3.scale(ray, d)), normal });
     nextPick();
-  };
-  poll();
+  });
 }
 function rayDir(cx, cy) {
   const x = (cx / canvas.clientWidth) * 2 - 1, y = 1 - (cy / canvas.clientHeight) * 2;
@@ -881,11 +880,14 @@ function recomputeState() {
     }
     stateBytes[i] = mode | (selMask[i] ? 4 : 0) | (hoverIds && hoverIds.has(i) ? 8 : 0) | (bp.on && bp.hair[i] ? 16 : 0) | (meshes[i].op ? 32 : 0);
   }
-  gl.bindTexture(gl.TEXTURE_2D, stateTex);
-  gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
-  gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 64, 64, gl.RED_INTEGER, gl.UNSIGNED_BYTE, stateBytes);
+  uploadState();
   blockCounts();
   requestRender();
+}
+function uploadState() {
+  for (let i = 0; i < NM; i++) partData[i * 2 + 1] = stateBytes[i];
+  gl.bindTexture(gl.TEXTURE_2D, partTex);
+  gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 64, 64, gl.RG_INTEGER, gl.UNSIGNED_INT, partData);
 }
 function setHover(ids) {   // only flips the hover bit: no full recompute, and pick snapshots stay valid
   const same = (!ids && !hoverIds) || (ids && hoverIds && ids.size === hoverIds.size && [...ids].every((x) => hoverIds.has(x)));
@@ -893,9 +895,7 @@ function setHover(ids) {   // only flips the hover bit: no full recompute, and p
   if (hoverIds) for (const i of hoverIds) stateBytes[i] &= ~8;
   hoverIds = ids;
   if (hoverIds) for (const i of hoverIds) stateBytes[i] |= 8;
-  gl.bindTexture(gl.TEXTURE_2D, stateTex);
-  gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
-  gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 64, 64, gl.RED_INTEGER, gl.UNSIGNED_BYTE, stateBytes);
+  uploadState();
   requestRender();
 }
 function select(s, opts = {}) {
@@ -924,6 +924,9 @@ const nav = { back: [], fwd: [] };
 let navRestoring = false;
 function camPose() { return { target: cam.g.target.slice(), dist: cam.g.dist, yaw: cam.g.yaw, pitch: cam.g.pitch }; }
 function sameSel(a, b) { return !!a && !!b && a.kind === b.kind && a.name === b.name && a.ids.length === b.ids.length && a.ids[0] === b.ids[0]; }
+function nearYaw(y) {   // y shifted by whole turns to within half a turn of the current goal (shortest way round)
+  return y - 2 * Math.PI * Math.round((y - cam.g.yaw) / (2 * Math.PI));
+}
 function navGo(dir) {
   const from = dir < 0 ? nav.back : nav.fwd, to = dir < 0 ? nav.fwd : nav.back;
   const e = from.pop();
@@ -934,10 +937,7 @@ function navGo(dir) {
   navRestoring = false;
   xray = e.xray;
   recomputeState(); showInfo();
-  let y = e.cam.yaw;
-  while (y - cam.g.yaw > Math.PI) y -= 2 * Math.PI;
-  while (y - cam.g.yaw < -Math.PI) y += 2 * Math.PI;
-  Object.assign(cam.g, { target: e.cam.target.slice(), dist: e.cam.dist, yaw: y, pitch: e.cam.pitch });
+  Object.assign(cam.g, { target: e.cam.target.slice(), dist: e.cam.dist, yaw: nearYaw(e.cam.yaw), pitch: e.cam.pitch });
   cam.rate = 7;
   requestRender();
   updateNavUI();
@@ -1042,8 +1042,7 @@ function setView(name) {
   const views = { front: [0, 0.05], back: [Math.PI, 0.05], left: [-Math.PI / 2, 0.05], right: [Math.PI / 2, 0.05],
     top: [0, Math.PI / 2 - 0.001] };
   const v = views[name] || views.front;
-  let y = v[0]; while (y - cam.g.yaw > Math.PI) y -= 2 * Math.PI; while (y - cam.g.yaw < -Math.PI) y += 2 * Math.PI;
-  cam.g.yaw = y; cam.g.pitch = v[1]; cam.rate = 7;
+  cam.g.yaw = nearYaw(v[0]); cam.g.pitch = v[1]; cam.rate = 7;
   requestRender();
 }
 function resetView() { setView('front'); focusBox(shownBox()); }
@@ -1073,13 +1072,13 @@ layout(location=1) in vec3 a_n;
 layout(location=2) in vec4 a_col;
 layout(location=3) in uint a_id;
 uniform mat4 u_vp;
-uniform highp usampler2D u_state;
+uniform highp usampler2D u_part;
 uniform highp sampler2D u_off;
 uniform vec3 u_eye;
 out vec3 v_n; out vec3 v_pos; flat out vec4 v_col; flat out uint v_flags;
 void main() {
   ivec2 tc = ivec2(int(a_id & 63u), int(a_id >> 6));
-  uint st = texelFetch(u_state, tc, 0).r;
+  uint st = texelFetch(u_part, tc, 0).y;
   if ((st & 3u) != 1u) { gl_Position = vec4(0.0, 0.0, 2.0, 1.0); return; }
   vec4 o = texelFetch(u_off, tc, 0);
   vec3 p = a_pos + o.xyz;   // strokes are stored at rest; they move with their part (explode, depth priority)
@@ -1263,11 +1262,11 @@ function drawPaint() {
   gl.uniformMatrix4fv(paintProg.u.u_vp, false, cam.vp);
   gl.uniform3fv(paintProg.u.u_eye, cam.eye);
   gl.uniform3fv(paintProg.u.u_key, V3.norm(V3.add(V3.add(V3.scale(cam.right, -0.6), V3.scale(cam.up, 0.7)), V3.scale(cam.fwd, -0.5))));
-  gl.uniform1i(paintProg.u.u_state, 0);
+  gl.uniform1i(paintProg.u.u_part, 0);
   gl.uniform1i(paintProg.u.u_off, 3);
   gl.uniform4fv(paintProg.u.u_clip, clip.on ? clip.eq : [0, 0, 0, 0]);
   gl.uniform1i(paintProg.u.u_blend, 0);
-  gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, stateTex);
+  gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, partTex);
   gl.activeTexture(gl.TEXTURE3); gl.bindTexture(gl.TEXTURE_2D, offTex);
   gl.enable(gl.POLYGON_OFFSET_FILL); gl.polygonOffset(-1, -2);
   gl.depthFunc(gl.LEQUAL);
@@ -1334,8 +1333,7 @@ function octEnc8(x, y, z) {
   if (z < 0) { const ou = (1 - Math.abs(v)) * (u >= 0 ? 1 : -1); v = (1 - Math.abs(u)) * (v >= 0 ? 1 : -1); u = ou; }
   return [Math.round((u * 0.5 + 0.5) * 255), Math.round((v * 0.5 + 0.5) * 255)];
 }
-function octDec8(a, b) {
-  let u = a / 255 * 2 - 1, v = b / 255 * 2 - 1;
+function octDec(u, v) {   // u, v in [-1, 1] -> unit normal
   const z = 1 - Math.abs(u) - Math.abs(v);
   if (z < 0) { const ou = (1 - Math.abs(v)) * (u >= 0 ? 1 : -1); v = (1 - Math.abs(u)) * (v >= 0 ? 1 : -1); u = ou; }
   return V3.norm([u, v, z]);
@@ -1384,9 +1382,8 @@ async function decodePaint(bytes) {
   const vs = () => { const z = vu(); return z % 2 ? -(z + 1) / 2 : z / 2; };
   for (const c of PAINT_MAGIC) if (u8() !== c) throw new Error('not a drawing file');
   const ver = u8();
-  if (ver < 1 || ver > 3) throw new Error('unsupported drawing version ' + ver);
-  let ds = 'bp3d';   // version 1 files predate datasets
-  if (ver >= 2) { ds = ''; for (let k = u8(); k > 0; k--) ds += String.fromCharCode(u8()); }
+  if (ver < 2 || ver > 3) throw new Error('unsupported drawing version ' + ver);
+  let ds = ''; for (let k = u8(); k > 0; k--) ds += String.fromCharCode(u8());
   if (ds !== DS.id) throw new Error(`drawing was made on dataset "${ds}", this page shows "${DS.id}"`);
   const byFj = new Map();
   meshes.forEach((m, i) => m.fj.forEach((f) => byFj.set(f, i)));
@@ -1405,7 +1402,7 @@ async function decodePaint(bytes) {
     const q = [0, 0, 0];
     for (let i = 0; i < n; i++) {
       for (let k = 0; k < 3; k++) q[k] += vs();
-      const nn = octDec8(u8(), u8());
+      const nn = octDec(u8() / 127.5 - 1, u8() / 127.5 - 1);
       if (ids[i] < 0) { missing++; continue; }
       p.push(q[0] * PAINT_Q, q[1] * PAINT_Q, q[2] * PAINT_Q, nn[0], nn[1], nn[2], ids[i]);
     }
@@ -1423,16 +1420,12 @@ async function savePaint() {
   const bytes = await encodePaint(paint.strokes);
   if (seq !== saveSeq) return;            // a newer save superseded this one
   paint.bytes = bytes.length;
-  try {
-    localStorage.setItem(PAINT_KEY, b64(bytes));
-    localStorage.removeItem('anatomy-paint-v1');
-  } catch (_) { /* storage full / disabled */ }
+  try { localStorage.setItem(PAINT_KEY, b64(bytes)); } catch (_) { /* storage full / disabled */ }
 }
 async function loadPaint() {
   try {
-    const v2 = localStorage.getItem(PAINT_KEY);
-    if (v2) paint.strokes = (await decodePaint(unb64(v2))).strokes;
-    else paint.strokes = JSON.parse(localStorage.getItem('anatomy-paint-v1') || '[]');   // legacy JSON
+    const b = localStorage.getItem(PAINT_KEY);
+    paint.strokes = b ? (await decodePaint(unb64(b))).strokes : [];
   } catch (e) { console.warn('stored drawing unreadable:', e.message); paint.strokes = []; }
   paint.gesture = paint.strokes.reduce((m, s) => Math.max(m, s.g || 0), 0);
   paint.dirty = true; updatePaintUI(); requestRender();
@@ -1547,54 +1540,23 @@ function takeSnap() {
   snap.pending = true;
   const vp = cam.vp.slice(), ver = stateVer, eye = cam.eye.slice(), far = cam.far;
   const ray = { fwd: cam.fwd.slice(), right: cam.right.slice(), up: cam.up.slice(), ty: Math.tan(cam.fov / 2) };
-  gl.bindFramebuffer(gl.FRAMEBUFFER, snap.fbo);
-  gl.viewport(0, 0, w, h);
-  gl.clearColor(0, 0, 0, 0);
-  gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LESS); gl.depthMask(true); gl.disable(gl.BLEND);
-  gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
-  setSceneUniforms(2);
-  gl.uniformMatrix4fv(scene.u.u_vp, false, vp);
-  gl.uniform3fv(scene.u.u_bmin, META.bmin);
-  gl.uniform3fv(scene.u.u_scale, META.scale);
-  if (!clip.on) gl.enable(gl.CULL_FACE);   // cross-section: back faces make the cut faces
-  drawChunks(2, vp);
-  gl.disable(gl.CULL_FACE);
-  gl.bindBuffer(gl.PIXEL_PACK_BUFFER, snap.pbo);
-  gl.readBuffer(gl.COLOR_ATTACHMENT0);
-  gl.readPixels(0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, 0);
-  gl.readBuffer(gl.COLOR_ATTACHMENT1);
-  gl.readPixels(0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, w * h * 4);
-  gl.readBuffer(gl.COLOR_ATTACHMENT0);
-  gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
-  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-  const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
-  gl.flush();
-  const poll = () => {
-    if (gl.clientWaitSync(sync, 0, 0) === gl.TIMEOUT_EXPIRED) { setTimeout(poll, 1); return; }
-    gl.deleteSync(sync);
-    const px = snap.px && snap.px.length === w * h * 8 ? snap.px : new Uint8Array(w * h * 8);
-    gl.bindBuffer(gl.PIXEL_PACK_BUFFER, snap.pbo);
-    gl.getBufferSubData(gl.PIXEL_PACK_BUFFER, 0, px);
-    gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
+  const out = snap.px && snap.px.length === w * h * 8 ? snap.px : new Uint8Array(w * h * 8);
+  idRender(snap.fbo, snap.pbo, w, h, vp, out, (px) => {
     Object.assign(snap, { px, vp, ver, eye, far, ray, pending: false });
     const b = snap.buf; snap.buf = [];
     for (const e of b) { if (e.up) { paint.cur = null; if (e.then) e.then(); } else e.fn(snapAt(e.x, e.y), e.ctx); }
     if (b.length && (!drag || !drag.painting)) { paint.cur = null; savePaint(); updatePaintUI(); }
     if (bp.on && bp.ringAt && (!drag || drag.painting)) bpRing(...bp.ringAt);
     if (hoverReq && !paint.on && !pointers.size) { const q = hoverReq; hoverReq = null; hoverAt(q.x, q.y, q.px, q.py); }
-  };
-  poll();
+  });
 }
 function snapAt(x, y) {   // css px -> {id, point, normal} | null, from the snapshot
   const w = snap.w, h = snap.h, cx = Math.floor(x), cy = Math.floor(y);
   if (cx < 0 || cy < 0 || cx >= w || cy >= h) return null;
-  const o = ((h - 1 - cy) * w + cx) * 4, A = snap.px, B = w * h * 4;
-  const id = (A[o] | (A[o + 1] << 8)) - 1;
+  const { id, d, normal } = idAt(snap.px, ((h - 1 - cy) * w + cx) * 4, w * h * 4, snap.far);
   if (id < 0) return null;
-  const d = (A[B + o + 3] | (A[o + 2] << 8) | (A[o + 3] << 16)) / 16777215 * snap.far;
   const r = snap.ray, nx = ((cx + 0.5) / w) * 2 - 1, ny = 1 - ((cy + 0.5) / h) * 2, tx = r.ty * w / h;
   const dir = V3.norm(V3.add(r.fwd, V3.add(V3.scale(r.right, nx * tx), V3.scale(r.up, ny * r.ty))));
-  const normal = V3.norm([A[B + o] / 127.5 - 1, A[B + o + 1] / 127.5 - 1, A[B + o + 2] / 127.5 - 1]);
   return { id, point: V3.add(snap.eye, V3.scale(dir, d)), normal };
 }
 function paintTo(x, y) {   // sample the screen segment from the previous point every ~2 css px
@@ -1666,11 +1628,7 @@ async function bpInit() {
       const o = k * 6;
       P[g * 3] = bx + v[o] * sx; P[g * 3 + 1] = by + v[o + 1] * sy; P[g * 3 + 2] = bz + v[o + 2] * sz;
       part[g] = v[o + 3];
-      let x = v16[o + 4] / 32767, y = v16[o + 5] / 32767;
-      const z = 1 - Math.abs(x) - Math.abs(y);
-      if (z < 0) { const ox = (1 - Math.abs(y)) * (x >= 0 ? 1 : -1); y = (1 - Math.abs(x)) * (y >= 0 ? 1 : -1); x = ox; }
-      const l = Math.hypot(x, y, z) || 1;
-      N[g * 3] = x / l; N[g * 3 + 1] = y / l; N[g * 3 + 2] = z / l;
+      N.set(octDec(v16[o + 4] / 32767, v16[o + 5] / 32767), g * 3);
     }
     for (let t = 0; t < ix.length; t += 3) {
       const a = c.vbase + ix[t], b = c.vbase + ix[t + 1], d = c.vbase + ix[t + 2];
@@ -1737,7 +1695,6 @@ function bpUpload(g0, g1) {
   gl.bindTexture(gl.TEXTURE_2D, bp.tex);
   gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, r0, BP_W, r1 - r0 + 1, gl.RED, gl.FLOAT, bp.D, r0 * BP_W);
 }
-// painted part of triangle t: exact area where the linear interpolation of its vertex distances is < 0
 // painted part of triangle t, exactly: on the triangle's plane f(x) = |x|^2 + linear (fitted to the vertex values) is
 // < 0 inside a disc; the result is the disc-triangle intersection area
 function bpTriArea(t) {
@@ -2399,20 +2356,17 @@ NARROW.addEventListener('change', initPanels);
 const onLand = () => setSheet(LAND.matches ? 1 : 0);
 if (LAND.matches) onLand();
 LAND.addEventListener('change', onLand);
-{ // sheet handle: drag to resize, release snaps to the nearest height; tap toggles peek / half
+{ // sheet resize: drag the handle, or (touch) anywhere on the sheet when the gesture starts vertical and the content
+  // can't scroll that way (up while not full, down while scrolled to the top). Release snaps to the nearest height;
+  // tapping the handle toggles peek / half.
   const g = $('#grab'), insp = $('#insp');
-  let d = null;
-  g.addEventListener('pointerdown', (e) => {
-    try { g.setPointerCapture(e.pointerId); } catch (_) { /* synthetic pointer */ }
-    d = { y: e.clientY, h: insp.offsetHeight, moved: false };
-    insp.style.transition = 'none';
-  });
-  g.addEventListener('pointermove', (e) => {
-    if (!d) return;
-    const dy = d.y - e.clientY;
+  let d = null, t = null;
+  const start = (y, moved) => { d = { y, h: insp.offsetHeight, moved }; insp.style.transition = 'none'; };
+  const move = (y) => {
+    const dy = d.y - y;
     if (Math.abs(dy) > 6) d.moved = true;
     if (d.moved) insp.style.height = `${Math.max(60, Math.min(innerHeight - 40, d.h + dy))}px`;
-  });
+  };
   const end = () => {
     if (!d) return;
     const h = insp.offsetHeight, snaps = [112, 0.48 * innerHeight, innerHeight - 64];
@@ -2420,8 +2374,31 @@ LAND.addEventListener('change', onLand);
     setSheet(!d.moved ? (sheet ? 0 : 1) : snaps.reduce((k, v, i) => (Math.abs(v - h) < Math.abs(snaps[k] - h) ? i : k), 0));
     d = null;
   };
+  g.addEventListener('pointerdown', (e) => {
+    try { g.setPointerCapture(e.pointerId); } catch (_) { /* synthetic pointer */ }
+    start(e.clientY, false);
+  });
+  g.addEventListener('pointermove', (e) => { if (d) move(e.clientY); });
   g.addEventListener('pointerup', end);
   g.addEventListener('pointercancel', end);
+  insp.addEventListener('touchstart', (e) => {
+    const ok = NARROW.matches && !LAND.matches && e.touches.length === 1 && !g.contains(e.target) && !e.target.closest('input[type=range]');
+    t = ok ? { x: e.touches[0].clientX, y: e.touches[0].clientY, grab: null } : null;
+  }, { passive: true });
+  insp.addEventListener('touchmove', (e) => {
+    if (!t) return;
+    const p = e.touches[0];
+    if (t.grab === null) {   // decide once, on the first real move (still cancelable: before native scrolling starts)
+      const dx = p.clientX - t.x, dy = p.clientY - t.y;
+      if (Math.abs(dx) + Math.abs(dy) < 4) return;
+      t.grab = e.cancelable && Math.abs(dy) > Math.abs(dx) && (dy < 0 ? sheet < 2 : sheet > 0 && insp.scrollTop <= 0);
+      if (t.grab) start(t.y, true);
+    }
+    if (t.grab) { e.preventDefault(); move(p.clientY); }
+  }, { passive: false });
+  const tend = () => { if (t && t.grab) end(); t = null; };
+  insp.addEventListener('touchend', tend);
+  insp.addEventListener('touchcancel', tend);
 }
 document.querySelectorAll('#insp [data-view]').forEach((b) => (b.onclick = () => setView(b.dataset.view)));
 $('#bAll').onclick = showAll;
@@ -2834,8 +2811,8 @@ window.addEventListener('keydown', (e) => {
   else if (k === ']') $('#tRight').click();
   else if (k === 'i' && sel) $('#aIso').click();
   else if (k === 'x' && sel) $('#aXray').click();
-  else if (k === 'u') unhideSel();
-  else if (k === 'c') setClip({ on: !clip.on });   // unhide just the (hidden) selection
+  else if (k === 'u') unhideSel();   // unhide just the (hidden) selection
+  else if (k === 'c') setClip({ on: !clip.on });
   else if (k === 'a') showAll();
   else if (k === 't') toggleTheme();
   else if (k === 'r') resetView();
@@ -2859,14 +2836,10 @@ async function main() {
   $('#nparts').textContent = `${NM} parts`;
   if (META.dataset && META.dataset.credit) $('#credit').innerHTML = META.dataset.credit;
 
-  // material texture: sRGB colour + gloss
-  const mat = new Uint8Array(4096 * 4);
+  // material: sRGB colour + gloss (packed RGBA8 into the part texture; uploaded with the state)
   const GLOSS = { skeletal: 60, muscular: 140, arterial: 190, venous: 190, nervous: 120, cardiac: 170, respiratory: 150,
     digestive: 170, urogenital: 160, endocrine: 140, lymphatic: 150, eye: 230, connective: 110, skin: 70, other: 120 };
-  meshes.forEach((m, i) => { mat.set(m.col, i * 4); mat[i * 4 + 3] = cats[m.k].gloss ?? GLOSS[cats[m.k].key] ?? 120; });
-  gl.bindTexture(gl.TEXTURE_2D, matTex);
-  gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
-  gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 64, 64, gl.RGBA_INTEGER, gl.UNSIGNED_BYTE, mat);
+  meshes.forEach((m, i) => (partData[i * 2] = (m.col[0] | (m.col[1] << 8) | (m.col[2] << 16) | ((cats[m.k].gloss ?? GLOSS[cats[m.k].key] ?? 120) << 24)) >>> 0));
 
   meshes.forEach((m, i) => (explode.off[i * 4 + 3] = m.z || 0));
   setExplode(0);   // uploads the per-part texture (depth-priority levels)
@@ -2891,12 +2864,11 @@ async function main() {
   if (saved) { sessionStorage.removeItem('anatomy-view'); try { applyViewState(JSON.parse(saved)); } catch (err) { console.warn('view restore', err); } }
 
   // load chunks in parallel, priority order, upload as they arrive
-  const order = META.chunks.map((c, i) => i);   // blocks are stored in load-priority order
   const totalBytes = META.chunks.reduce((s, c) => s + c.bytes, 0);
   const got = new Array(META.chunks.length).fill(0);
   let done = 0;
   const conc = Math.max(2, Math.min(6, (navigator.hardwareConcurrency || 4) - 1));
-  const queue = order.slice();
+  const queue = META.chunks.map((c, i) => i);   // blocks are stored in load-priority order
   const progress = () => {
     const l = got.reduce((s, x) => s + x, 0);
     $('#lbar').style.width = `${(100 * l / totalBytes).toFixed(1)}%`;
@@ -2930,13 +2902,14 @@ async function main() {
         if (d.type === 'progress') { got[ci] = d.loaded; progress(); return; }
         if (d.type === 'error') { rejectAll(new Error(d.error)); return; }
         const tu = performance.now();
-        upload(c, d.vbuf, d.ibufs, d.isz);
+        upload(c, d.vbuf, d.ibufs, d.isz, d.cbuf);
         timings.chunks[c.file] = { total: Math.round(performance.now() - t0), decode: Math.round(d.ms),
           upload: Math.round(performance.now() - tu), mb: +(c.bytes / 1e6).toFixed(2) };
         got[ci] = c.bytes; done++; progress();
         if (done === META.chunks.length) resolveAll(); else next(w);
       };
-      w.postMessage({ url: new URL(DS.dir + c.file, location.href).href, vc: c.vc, vbytes: c.vbytes, ic: c.ic, ibytes: c.ibytes, keep: lodKeep(c) });
+      w.postMessage({ url: new URL(DS.dir + c.file, location.href).href, vc: c.vc, vbytes: c.vbytes, ic: c.ic, ibytes: c.ibytes,
+        cc: c.cc, cbytes: c.cbytes });
     };
     for (let i = 0; i < Math.min(conc, queue.length); i++) next(spawn());
   });
@@ -2950,22 +2923,15 @@ async function main() {
   window.__viewer.ready = true;
   console.log('viewer ready', JSON.stringify({ loaded: timings.loaded, tris: loadedTris }));
 }
-// GPU memory: levels that would never be drawn (body paint keeps LOD0) or, on phones, that are > 70 % of the next finer
-// kept level are not decoded / uploaded; those levels draw the finer one (more triangles, never less detail).
-function lodKeep(c) {
-  const keep = c.ic.map(() => true);
-  if (META.dataset.surface) keep.fill(false, 1);
-  else if (PHONE) for (let L = 1, k = 0; L < c.ic.length; L++) { if (c.ic[L] > 0.7 * c.ic[k]) keep[L] = false; else k = L; }
-  return keep;
-}
-function upload(c, vbuf, ibufs, isz = 4) {
+function upload(c, vbuf, ibufs, isz = 4, cbuf = null) {
   const vb = gl.createBuffer();
   gl.bindBuffer(gl.ARRAY_BUFFER, vb);
   gl.bufferData(gl.ARRAY_BUFFER, vbuf, gl.STATIC_DRAW);
   const vaos = [], counts = [];
-  for (const [L, ibuf] of ibufs.entries()) {
+  for (const [L, ibuf] of [...ibufs, cbuf].entries()) {   // last: hole caps (own VAO; none -> null)
+    if (L === ibufs.length && !ibuf) { vaos.push(null); continue; }
     if (!ibuf) { vaos.push(vaos[L - 1]); counts.push(counts[L - 1]); continue; }
-    counts.push(c.ic[L]);
+    counts.push(L < ibufs.length ? c.ic[L] : c.cc);
     const vao = gl.createVertexArray();
     gl.bindVertexArray(vao);
     gl.bindBuffer(gl.ARRAY_BUFFER, vb);
@@ -2981,7 +2947,8 @@ function upload(c, vbuf, ibufs, isz = 4) {
     vaos.push(vao);
   }
   gl.bindVertexArray(null);
-  const ch = { vaos, counts, itype: isz === 2 ? gl.UNSIGNED_SHORT : gl.UNSIGNED_INT, cat: c.cat, m0: c.m0, m1: c.m1, b: c.b,
+  const capVao = vaos.pop(), capN = counts.length > ibufs.length ? counts.pop() : 0;
+  const ch = { vaos, counts, capVao, capN, itype: isz === 2 ? gl.UNSIGNED_SHORT : gl.UNSIGNED_INT, cat: c.cat, m0: c.m0, m1: c.m1, b: c.b,
     vbase: c.vbase };
   chunkBox(ch);
   chunksGL.push(ch);
@@ -3019,24 +2986,9 @@ window.__viewer = {
   pick: (x, y) => pick(x, y),
   find: (name) => searchIdx.filter((e) => e.name.toLowerCase() === name.toLowerCase()),
   meshByName: (name) => meshes.findIndex((m) => m.n.toLowerCase() === name.toLowerCase()),
-  // render N frames synchronously-timed (GPU finish) for benchmarking
-  bench(n = 30, orbit = true) {
-    const t = [];
-    for (let i = 0; i < n; i++) {
-      if (orbit) { cam.yaw += 0.05; cam.g.yaw = cam.yaw; }
-      const t0 = performance.now();
-      render();
-      gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(4));  // force finish
-      t.push(performance.now() - t0);
-    }
-    t.sort((a, b) => a - b);
-    return { median: +t[n >> 1].toFixed(2), min: +t[0].toFixed(2), max: +t[n - 1].toFixed(2), ...lastDrawStats };
-  },
   paint, setPaintMode, undoPaint, redoPaint, navGo, nav, hiddenList, unhide, setPreview, containsOf, encodePaint, decodePaint, importPaint, savePaint, loadPaint,
-  _dbg: () => ({ gl, chunksGL, meshes, META, render, cam, setSceneUniforms, scene }),
-  // throughput: n frames back-to-back, single sync -> ms per frame (amortises readback/IPC latency)
+  _dbg: () => ({ gl, chunksGL, meshes, META, render, cam, drawScene, scene }),
   // jump the camera to its animation goal (no transition frames)
-  _q: () => ({ scale: +renderScale.toFixed(2), lodBias: +lodBias.toFixed(2) }),
   settle() { cam.target = cam.g.target.slice(); cam.dist = cam.g.dist; cam.yaw = cam.g.yaw; cam.pitch = cam.g.pitch; requestRender(); },
   // rAF-driven orbit for `ms`: presented-frame intervals + CPU submit time of render(); fixed render scale
   loopBench(ms = 1500, opts = {}) {
@@ -3063,7 +3015,7 @@ window.__viewer = {
       requestAnimationFrame(f);
     });
   },
-  benchT(n = 60, orbit = true) {
+  benchT(n = 60, orbit = true) {   // n frames back-to-back, one sync -> ms per frame (amortises readback latency)
     const px = new Uint8Array(4);
     render(); gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
     const t0 = performance.now();
