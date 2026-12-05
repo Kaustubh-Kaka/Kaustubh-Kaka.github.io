@@ -41,10 +41,13 @@
         <input id="guide-toggle-check" type="checkbox" checked />
       </div>
     </template>
-    <template id="TRS-content">
-      <button style="height: 100px; width: 100px; background-color: #000;">
-        click me
-      </button>
+    <template id="anatomy-content">
+      <iframe
+        id="anatomy-frame"
+        src="./anatomy/index.html"
+        title="Anatomy viewer"
+        style="display: block; width: 100%; height: calc(100vh - 75px); border: none;"
+      ></iframe>
     </template>
     <div>
       <div id="topnav">
@@ -57,12 +60,12 @@
           (placeholder)
         </button>
         <button
-          style="grid-area: TRS;"
+          style="grid-area: anatomy;"
           class="navitem"
-          id="TRS"
-          data-content="TRS"
+          id="anatomy"
+          data-content="anatomy"
         >
-          TRS
+          Anatomy
         </button>
         <button
           style="grid-area: blog;"

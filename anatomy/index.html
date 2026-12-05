@@ -1,0 +1,297 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Anatomy Viewer</title>
+<script>document.documentElement.dataset.theme = localStorage.getItem('anatomy-theme') ||
+  (matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark');
+{ // preload the active dataset's meta (main.js picks the same dataset)
+  const ds = new URLSearchParams(location.search).get('ds') || localStorage.getItem('anatomy-ds') || 'zanat';
+  const l = document.createElement('link');
+  l.rel = 'preload'; l.as = 'fetch'; l.crossOrigin = 'anonymous'; l.href = ({ zanskin: 'data-zanskin/' }[ds] || 'data-zanat/') + 'meta.json';
+  document.head.appendChild(l); }</script>
+<link rel="modulepreload" href="js/main.js">
+<style>
+:root {
+  --bg: #1c1f23; --side: #141619; --line: #262a30; --text: #e4e6ea; --dim: #8a919b; --faint: #5c636d;
+  --hover: #1f2328; --accent: #4fb3ff; --accent-bg: #1d3447; --tip-bg: #0f1113; --tip-text: #e4e6ea; --thumb: #2a2f36;
+  --sw: 280px; --iw: 290px; font-size: 13px; color-scheme: dark;
+}
+:root[data-theme=light] {
+  --bg: #eef0f3; --side: #ffffff; --line: #e1e4e8; --text: #1d2127; --dim: #59616b; --faint: #949ba5;
+  --hover: #f1f3f5; --accent: #1672c9; --accent-bg: #e2eefa; --tip-bg: #1d2127; --tip-text: #f4f5f7; --thumb: #cfd4da;
+  color-scheme: light;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; overflow: hidden; background: var(--bg); color: var(--text);
+  font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+button { font: inherit; color: var(--text); background: none; border: 0; border-radius: 4px; padding: 4px 8px;
+  cursor: pointer; white-space: nowrap; }
+button:hover { background: var(--hover); }
+button.on { background: var(--accent-bg); color: var(--accent); }
+button:disabled { color: var(--faint); cursor: default; background: none; }
+input[type=search] { width: 100%; padding: 7px 9px; border: 1px solid var(--line); border-radius: 4px; background: var(--bg);
+  color: var(--text); font: inherit; outline: none; }
+input[type=search]:focus { border-color: var(--accent); }
+
+aside { position: fixed; top: 0; bottom: 0; background: var(--side); display: flex; flex-direction: column; z-index: 2; }
+#side { left: 0; width: var(--sw); border-right: 1px solid var(--line); }
+#insp { right: 0; width: var(--iw); border-left: 1px solid var(--line); overflow-y: auto; }
+#gl { position: fixed; top: 0; bottom: 0; left: var(--sw); right: var(--iw); width: calc(100% - var(--sw) - var(--iw));
+  height: 100%; display: block; touch-action: none; outline: none; }
+body.drawing #gl { cursor: crosshair; }
+
+.head { padding: 14px 14px 10px; }
+.title { font-weight: 600; font-size: 14px; display: flex; align-items: center; }
+#theme { margin-left: auto; padding: 2px 6px; color: var(--dim); font-size: 14px; line-height: 1; }
+.sub { color: var(--faint); font-size: 11px; margin-top: 2px; }
+#dataset { field-sizing: content; font: inherit; color: var(--dim); background: none; border: 0; padding: 0; margin: 0 0 0 -2px; cursor: pointer; outline: none; }
+#dataset:hover { color: var(--text); }
+#dataset option { background: var(--side); color: var(--text); }
+#tabs { display: flex; gap: 2px; padding: 0 10px 8px; border-bottom: 1px solid var(--line); }
+#treeKind { margin-left: auto; color: var(--dim); font-size: 11px; }
+#list { flex: 1; overflow-y: auto; overflow-x: hidden; padding: 6px 4px; }
+#list::-webkit-scrollbar, #insp::-webkit-scrollbar { width: 8px; }
+#list::-webkit-scrollbar-thumb, #insp::-webkit-scrollbar-thumb { background: var(--thumb); }
+.row { display: flex; align-items: center; gap: 7px; padding: 0 8px; height: 26px; border-radius: 4px; cursor: pointer;
+  white-space: nowrap; }
+.row:hover { background: var(--hover); }
+.row.sel { background: var(--accent-bg); color: var(--accent); }
+.row .name { flex: 1; overflow: hidden; text-overflow: ellipsis; }
+.row .cnt { color: var(--faint); font-size: 11px; font-variant-numeric: tabular-nums; }
+.row .caret { width: 12px; color: var(--faint); text-align: center; flex: none; font-size: 9px; }
+.dot { width: 10px; height: 10px; border-radius: 2px; flex: none; }
+.vis { font-size: 11px; color: var(--dim); width: 44px; text-align: right; flex: none; padding: 2px 0; }
+.vis.ghost { color: var(--accent); }
+.vis.off { color: var(--faint); }
+.row.dim .name { color: var(--faint); }
+.foot { padding: 8px 14px 12px; border-top: 1px solid var(--line); color: var(--faint); font-size: 10.5px; line-height: 1.5; }
+.foot a { color: var(--faint); }
+
+.sec { padding: 12px 14px; border-bottom: 1px solid var(--line); }
+.sec h3 { margin: 0 0 8px; font-size: 11px; font-weight: 500; color: var(--faint); text-transform: uppercase; letter-spacing: 0.6px; }
+#iname { font-size: 15px; font-weight: 600; line-height: 1.3; }
+#iname::first-letter, #tip::first-letter { text-transform: uppercase; }
+#ihid { display: flex; align-items: center; gap: 8px; margin-top: 8px; padding: 5px 8px; border-radius: 6px; background: var(--accent-bg); color: var(--accent); font-size: 11px; }
+#ihid span { flex: 1; }
+#ihid button { padding: 2px 8px; }
+#imeta { color: var(--dim); font-size: 11px; margin-top: 4px; line-height: 1.5; word-break: break-word; }
+#icrumbs { margin-top: 8px; font-size: 12px; line-height: 1.7; color: var(--faint); }
+#icrumbs a { color: var(--dim); cursor: pointer; text-decoration: none; }
+#icrumbs a:hover { color: var(--accent); }
+.btns { display: flex; flex-wrap: wrap; gap: 2px; margin-left: -8px; }
+.empty { color: var(--faint); line-height: 1.6; font-size: 12px; }
+.swatches { display: flex; gap: 6px; margin: 8px 0; }
+.swatches button { width: 22px; height: 22px; padding: 0; border-radius: 3px; outline-offset: 2px; box-shadow: inset 0 0 0 1px var(--line); }
+.swatches button.on { outline: 2px solid var(--text); }
+.range { display: flex; align-items: center; gap: 8px; color: var(--dim); font-size: 12px; }
+.range input { flex: 1; accent-color: var(--accent); }
+.kbd { color: var(--faint); font-size: 11px; line-height: 1.8; }
+.kbd b { color: var(--dim); font-weight: 500; }
+#bpRead { margin: 2px 0 8px; color: var(--faint); font-size: 12px; font-variant-numeric: tabular-nums; }
+#bpPct { font-size: 22px; color: var(--text); font-weight: 600; margin-right: 6px; }
+#bpParts { margin-top: 8px; font-size: 11px; font-variant-numeric: tabular-nums; }
+#bpParts div { display: flex; justify-content: space-between; gap: 8px; padding: 1px 0; }
+#bpParts span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+#bpParts span:last-child { flex: none; white-space: nowrap; }
+#bpParts span:last-child, #bpSec .note { color: var(--faint); }
+#bpSec .note { font-size: 10.5px; line-height: 1.45; margin-top: 8px; }
+.ctx { color: var(--faint); font-size: 10.5px; }
+#bpRing { position: fixed; display: none; pointer-events: none; border-radius: 50%; border: 1.5px solid rgba(255, 255, 255, 0.85);
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.35); z-index: 5; }
+#stats { color: var(--faint); font-size: 11px; line-height: 1.6; font-variant-numeric: tabular-nums; }
+label.chk { display: flex; align-items: center; gap: 8px; color: var(--dim); cursor: pointer; padding: 3px 0; }
+label.chk input { accent-color: var(--accent); margin: 0; }
+
+#tip { position: fixed; pointer-events: none; z-index: 3; padding: 3px 7px; border-radius: 3px; font-size: 12px;
+  background: var(--tip-bg); color: var(--tip-text); display: none; }
+#load { position: fixed; top: 0; left: var(--sw); right: var(--iw); height: 2px; z-index: 4; background: var(--line); }
+#load i { display: block; height: 100%; width: 0; background: var(--accent); transition: width 0.15s; }
+#ltext { position: fixed; bottom: 12px; left: calc(var(--sw) + 12px); color: var(--dim); font-size: 11px; z-index: 4; }
+body.hide-left { --sw: 0px; } body.hide-left #side { display: none; }
+body.hide-right { --iw: 0px; } body.hide-right #insp { display: none; }
+body.rotkey #gl { cursor: grab; }
+.ovl { position: fixed; top: 10px; z-index: 3; display: flex; align-items: center; gap: 1px; padding: 3px;
+  background: var(--side); border: 1px solid var(--line); border-radius: 6px; }
+#navL { left: calc(var(--sw) + 10px); }
+#navR { right: calc(var(--iw) + 10px); }
+.ovl button { padding: 4px; line-height: 0; color: var(--dim); }
+.ovl button:hover:not(:disabled) { color: var(--text); }
+.ovl button.on { color: var(--accent); background: none; }
+.ovl svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+.ovl .sep { width: 1px; height: 16px; background: var(--line); margin: 0 3px; }
+#toast { position: fixed; bottom: 52px; left: calc(var(--sw) + (100% - var(--sw) - var(--iw)) / 2); transform: translateX(-50%);
+  z-index: 4; display: none; align-items: center; gap: 8px; background: var(--tip-bg); color: var(--tip-text);
+  padding: 5px 6px 5px 12px; border-radius: 4px; font-size: 12px; white-space: nowrap; }
+#toast.show { display: flex; }
+#toast button { color: var(--accent); padding: 2px 8px; }
+#toast button:hover { background: none; text-decoration: underline; }
+.sub3 { margin: 12px 0 2px; font-size: 11px; font-weight: 500; color: var(--faint); text-transform: uppercase; letter-spacing: 0.6px; }
+#icontains, #hiddenList { max-height: 220px; overflow-y: auto; margin: 0 -8px; }
+#icontains .row, #hiddenList .row { height: 24px; }
+#hiddenList .show { color: var(--accent); font-size: 11px; }
+#iabout details { margin: 0 0 2px; }
+#iabout summary { cursor: pointer; padding: 3px 0; color: var(--text); font-size: 12px; list-style-position: outside; margin-left: 12px; }
+#iabout summary:hover { color: var(--accent); }
+#iabout .txt { white-space: pre-wrap; color: var(--dim); font-size: 11.5px; line-height: 1.45; max-height: 260px; overflow-y: auto;
+  padding: 2px 0 8px 12px; }
+.sec h3 .mini { float: right; font-size: 11px; padding: 0 4px; margin-top: -2px; text-transform: none; letter-spacing: 0; color: var(--accent); }
+.seg { display: flex; gap: 2px; margin: 8px 0 0 -8px; flex-wrap: wrap; }
+.swatches label.custom { width: 22px; height: 22px; border-radius: 3px; cursor: pointer; position: relative; outline-offset: 2px;
+  background: conic-gradient(#ff4d4d, #ffe14d, #3ddc84, #4fb3ff, #b57bff, #ff4d4d); box-shadow: inset 0 0 0 1px var(--line); }
+.swatches label.custom.on { outline: 2px solid var(--text); }
+.swatches label.custom input { position: absolute; inset: 0; opacity: 0; cursor: pointer; width: 100%; height: 100%; border: 0; padding: 0; }
+.range span:first-child { width: 48px; }
+.range span:last-child { min-width: 46px; text-align: right; white-space: nowrap; }
+.range + .range { margin-top: 4px; }
+#err { position: fixed; inset: 0; display: none; align-items: center; justify-content: center; z-index: 9; background: var(--bg); }
+#err div { max-width: 560px; padding: 20px; white-space: pre-wrap; color: var(--dim); }
+#drawhint { position: fixed; bottom: 12px; left: calc(var(--sw) + (100% - var(--sw) - var(--iw)) / 2); transform: translateX(-50%);
+  z-index: 2; background: var(--tip-bg); color: var(--tip-text); font-size: 12px; padding: 5px 10px; border-radius: 3px; display: none; }
+body.drawing #drawhint { display: block; }
+
+@media (max-width: 900px) {
+  :root { --sw: 0px; --iw: 0px; }
+  #side { width: 260px; transform: translateX(-100%); }
+  #insp { top: auto; height: 42vh; left: 0; width: auto; border-left: 0; border-top: 1px solid var(--line); }
+  #gl { bottom: 42vh; height: 58vh; }
+  body.side-open #side { transform: none; }
+}
+</style>
+</head>
+<body>
+<canvas id="gl" tabindex="0"></canvas>
+
+<aside id="side">
+  <div class="head">
+    <div class="title">Anatomy<button id="theme" title="Light / dark theme (T)">◐</button></div>
+    <div class="sub"><select id="dataset" title="Dataset (one at a time; switching reloads)"></select> · <span id="nparts">…</span></div>
+    <div style="margin-top:10px"><input id="search" type="search" placeholder="Search  /" autocomplete="off" spellcheck="false"></div>
+  </div>
+  <div id="tabs">
+    <button data-tab="systems" class="on">Systems</button>
+    <button data-tab="tree">Structure</button>
+    <button id="treeKind" title="Switch hierarchy">part-of</button>
+  </div>
+  <div id="list"></div>
+  <div class="foot" id="credit"></div>
+</aside>
+
+<aside id="insp">
+  <div class="sec" id="selSec">
+    <div id="noSel" class="empty">Click a structure to select it.<br>Double-click to focus.</div>
+    <div id="hasSel" style="display:none">
+      <div id="iname"></div>
+      <div id="imeta"></div>
+      <div id="ihid" style="display:none"><span id="ihidMsg"></span><button id="ihidBtn" title="Unhide just this selection; the rest stays hidden  (U)">Unhide</button></div>
+      <div id="icrumbs"></div>
+      <div class="btns" style="margin-top:10px">
+        <button id="aFocus" title="F">Focus</button>
+        <button id="aIso" title="Hide everything else (I) · stays hidden after deselecting; Undo / Hidden list / I again to restore">Isolate</button>
+        <button id="aXray" title="X">X-ray</button>
+        <button id="aHide" title="H">Hide</button>
+        <button id="aClear" title="Esc">Clear</button>
+      </div>
+      <div id="containsWrap" style="display:none">
+        <div class="sub3">Contains · <span id="containsN"></span></div>
+        <div id="icontains" title="Hover to see inside · click to select · ↓ selects the first"></div>
+      </div>
+      <div id="aboutWrap" style="display:none">
+        <div class="sub3">About · <span id="aboutN"></span></div>
+        <div id="iabout"></div>
+      </div>
+    </div>
+  </div>
+  <div class="sec" id="hiddenSec" style="display:none">
+    <h3>Hidden <button id="hShowAll" class="mini">Show all</button></h3>
+    <div id="hiddenList"></div>
+  </div>
+  <div class="sec" id="bpSec" style="display:none">
+    <h3>Body paint · TBSA</h3>
+    <div id="bpRead"><b id="bpPct">0.00 %</b> <span id="bpArea"></span></div>
+    <div class="btns">
+      <button id="bpPaint" title="B">Paint skin</button>
+      <button id="bpErase" title="E while painting">Erase</button>
+    </div>
+    <div class="range"><span>Brush</span><input id="bpSize" type="range" min="0" max="100" value="45"><span id="bpSizeV"></span></div>
+    <div class="btns" style="margin-top:6px">
+      <button id="bpUndo" title="Ctrl+Z">Undo</button>
+      <button id="bpRedo" title="Ctrl+Shift+Z / Ctrl+Y">Redo</button>
+      <button id="bpClear">Clear</button>
+    </div>
+    <div id="bpParts"></div>
+    <div class="note">% of the total body surface area (outer skin, 3 mm shell inner sheet and hair excluded). Paints the
+      visible skin facing you; rotate to reach the rest.</div>
+  </div>
+  <div class="sec" id="drawSec">
+    <h3>Draw</h3>
+    <div class="btns">
+      <button id="dToggle" title="D">Draw on selection</button>
+      <button id="dErase" title="E">Erase</button>
+    </div>
+    <div class="seg" id="dStyle">
+      <button data-style="pen" class="on" title="Solid line">Solid</button>
+      <button data-style="dash" title="Dashed line">Dashed</button>
+      <button data-style="dot" title="Dotted line">Dotted</button>
+      <button data-style="arrow" title="Line ending in an arrowhead">Arrow</button>
+    </div>
+    <div class="swatches" id="dColors"></div>
+    <div class="range"><span>Size</span><input id="dSize" type="range" min="0" max="100" value="40"><span id="dSizeV"></span></div>
+    <div class="range"><span>Opacity</span><input id="dAlpha" type="range" min="15" max="100" value="100"><span id="dAlphaV"></span></div>
+    <div class="btns" style="margin-top:6px">
+      <button id="dUndo" title="Ctrl+Z">Undo</button>
+      <button id="dRedo" title="Ctrl+Shift+Z / Ctrl+Y">Redo</button>
+      <button id="dClear">Clear all</button>
+    </div>
+    <div class="btns">
+      <button id="dSave" title="Save drawing to a file">Save…</button>
+      <button id="dLoad" title="Load a drawing file (or drop it on the page)">Load…</button>
+      <input id="dFile" type="file" accept=".apaint" hidden>
+    </div>
+  </div>
+  <div class="sec">
+    <h3>View</h3>
+    <div class="btns">
+      <button data-view="front" title="1">Front</button><button data-view="back" title="2">Back</button>
+      <button data-view="left" title="3">Left</button><button data-view="right" title="4">Right</button>
+      <button data-view="top" title="5">Top</button><button id="bReset" title="R">Reset</button>
+    </div>
+    <div class="btns" style="margin-top:4px"><button id="bAll" title="A">Show all</button></div>
+  </div>
+  <div class="sec">
+    <h3>Display</h3>
+    <label class="chk"><input type="checkbox" id="oAO" checked> Ambient occlusion</label>
+    <label class="chk"><input type="checkbox" id="oLod" checked> Dynamic detail</label>
+    <label class="chk"><input type="checkbox" id="oDyn" checked> Adaptive resolution</label>
+    <div id="stats" style="margin-top:6px"></div>
+  </div>
+  <div class="sec kbd">
+    <b>Drag</b> rotate · <b>Right-drag</b> pan · <b>Wheel</b> zoom · <b>Click</b> select · <b>Ctrl-click</b> add ·
+    <b>Dbl-click</b> focus · <b>← →</b> previous/next at same level · <b>↑ ↓</b> parent/inside · <b>Home</b> whole body ·
+    <b>F H I X</b> focus/hide/isolate/x-ray · <b>Shift+H</b> unhide last · <b>U</b> unhide selection · <b>D</b> draw (<b>Space</b>+drag rotates) ·
+    <b>[ ]</b> panels · <b>Esc</b> clear
+  </div>
+</aside>
+
+<div id="navL" class="ovl">
+  <button id="tLeft" title="Toggle left panel  ["><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/></svg></button>
+  <span class="sep"></span>
+  <button id="nBack" title="Back to previous selection" disabled><svg viewBox="0 0 24 24"><path d="M15 6l-6 6 6 6"/></svg></button>
+  <button id="nFwd" title="Forward" disabled><svg viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></svg></button>
+  <button id="nHome" title="Whole body  Home"><svg viewBox="0 0 24 24"><path d="M4 11l8-7 8 7M6 9.5V20h12V9.5"/></svg></button>
+  <button id="nFocus" title="Frame selection, or return to the last one  F" disabled><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M4 8V4h4M16 4h4v4M20 16v4h-4M8 20H4v-4"/></svg></button>
+</div>
+<div id="navR" class="ovl">
+  <button id="tRight" title="Toggle right panel  ]"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 4v16"/></svg></button>
+</div>
+<div id="toast"><span id="toastMsg"></span><button id="toastBtn"></button></div>
+<div id="load"><i id="lbar"></i></div>
+<div id="ltext">Loading…</div>
+<div id="drawhint">Drawing on selection · left-drag paint · right-drag rotate · D to exit</div>
+<div id="tip"></div>
+<div id="bpRing"></div>
+<div id="err"><div id="errmsg"></div></div>
+<script type="module" src="js/main.js"></script>
+</body>
+</html>
