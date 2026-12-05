@@ -1,12 +1,12 @@
 // Decodes one geometry block produced by tools/build_zanat.py (module worker).
-// in : {url, vc, vbytes, ic: [per LOD level], ibytes: [per LOD level]}
+// in : {url, vc, vbytes, ic: [per LOD level], ibytes: [per LOD level], keep: [per LOD level: decode it]}
 // out: {type:'progress', loaded} ... {type:'done', vbuf, ibufs, isz, ms}
 //   vbuf : 12 B per vertex [u16 qx, qy, qz, partId, i16 octX, octY]
-//   ibufs: index buffer per LOD level (block-local): Uint16 when the block has <= 65536 vertices, else Uint32 (isz)
+//   ibufs: index buffer per LOD level (null where not kept) (block-local): Uint16 when the block has <= 65536 vertices, else Uint32 (isz)
 import { MeshoptDecoder } from '../vendor/meshoptimizer/meshopt_decoder.js';
 
 self.onmessage = async (ev) => {
-  const { url, vc, ic, vbytes, ibytes } = ev.data;
+  const { url, vc, ic, vbytes, ibytes, keep } = ev.data;
   try {
     const res = await fetch(url);
     if (!res.ok) throw new Error(`${url}: HTTP ${res.status}`);
@@ -31,12 +31,13 @@ self.onmessage = async (ev) => {
     const ibufs = [], isz = vc <= 65536 ? 2 : 4;   // 16-bit indices where they fit: half the index memory / bandwidth
     let off = vbytes;
     for (let L = 0; L < ic.length; L++) {
+      if (keep && !keep[L]) { off += ibytes[L]; ibufs.push(null); continue; }   // level not used on this device
       const ib = new Uint8Array(ic[L] * isz);
       MeshoptDecoder.decodeIndexBuffer(ib, ic[L], isz, src.subarray(off, off + ibytes[L]));
       off += ibytes[L];
       ibufs.push(ib.buffer);
     }
-    self.postMessage({ type: 'done', vbuf: v8.buffer, ibufs, isz, ms: performance.now() - t0 }, [v8.buffer, ...ibufs]);
+    self.postMessage({ type: 'done', vbuf: v8.buffer, ibufs, isz, ms: performance.now() - t0 }, [v8.buffer, ...ibufs.filter(Boolean)]);
   } catch (e) {
     self.postMessage({ type: 'error', error: String(e && e.message ? e.message + '\n' + e.stack : e) });
   }

@@ -43,6 +43,12 @@ const DS = (() => {
   return DATASETS.find((d) => d.id === want) || DATASETS[0];
 })();
 const canvas = $('#gl');
+const TOUCH = matchMedia('(pointer: coarse)').matches;   // primary input is a finger: touch wording, no hover UI
+// phones (touch, short side <= 600 CSS px): render at most 1.5 device px per CSS px instead of 2 (~44 % fewer pixels;
+// slightly softer edges, still antialiased)
+const PHONE = TOUCH && Math.min(screen.width, screen.height) <= 600;
+const DPR_MAX = PHONE ? 1.5 : 2;
+if (TOUCH) $('#noSel').innerHTML = 'Tap a structure to select it.<br>Double-tap to focus.';
 const gl = canvas.getContext('webgl2', {
   antialias: false, depth: true, stencil: false, alpha: false, powerPreference: 'high-performance',
   preserveDrawingBuffer: false,
@@ -82,6 +88,8 @@ layout(location=2) in vec2 a_oct;
 uniform mat4 u_vp;
 uniform vec3 u_bmin, u_scale;
 uniform highp usampler2D u_state, u_mat;
+uniform highp sampler2D u_off;    // per part: explode offset (mm) + depth-priority level (w)
+uniform vec3 u_eye;
 uniform int u_pass;               // 0 solid, 1 ghost, 2 pick
 uniform highp sampler2D u_bp;     // body paint: power distance f (mm^2) per vertex, < 0 painted (BP_W wide)
 uniform int u_bpOn, u_vbase;      // u_vbase: first global vertex of the block being drawn
@@ -95,7 +103,12 @@ void main() {
   bool on = (u_pass == 1) ? (mode == 2u) : (mode == 1u);
   if (u_pass == 2 && (st & 16u) != 0u) on = false;   // not pickable (hair while body painting)
   if (!on) { gl_Position = vec4(0.0, 0.0, 2.0, 1.0); return; }   // outside clip volume -> culled
-  vec3 p = u_bmin + a_pos * u_scale;
+  vec4 o = texelFetch(u_off, tc, 0);
+  vec3 p = u_bmin + a_pos * u_scale + o.xyz;
+  // z-fighting: parts with near-coincident surfaces get build-time levels (smaller part higher); each level moves the
+  // part towards the eye by 2.5e-5 x its distance, a few depth-buffer steps at any zoom. Along the eye ray: no shift
+  // on screen.
+  p += (u_eye - p) * (o.w * 2.5e-5);
   vec2 e = a_oct * (1.0 / 32767.0);
   vec3 n = vec3(e, 1.0 - abs(e.x) - abs(e.y));
   if (n.z < 0.0) n.xy = (1.0 - abs(n.yx)) * vec2(n.x >= 0.0 ? 1.0 : -1.0, n.y >= 0.0 ? 1.0 : -1.0);
@@ -118,29 +131,47 @@ uniform vec3 u_bpC;
 uniform vec3 u_eye, u_key, u_fill;
 uniform float u_far, u_exposure;
 uniform vec3 u_selColor;
+#ifdef CLIP
+uniform vec4 u_clip;   // cross-section: removed where dot(xyz, p) + w > 0
+#endif
 layout(location=0) out vec4 o_col;
 layout(location=1) out vec4 o_nrm;   // pick pass only (second target)
 vec3 aces(vec3 x) { return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0); }
 void main() {
   uint v_id = v_im.x & 65535u, v_flags = v_im.x >> 16;
   vec4 v_mat = vec4(uvec4(v_im.y, v_im.y >> 8, v_im.y >> 16, v_im.y >> 24) & 255u) * (1.0 / 255.0);
+  vec3 P = v_pos, Nv = v_n;
+  bool cap = false;
+#ifdef CLIP
+  // Cut face: with back faces drawn, a closed part's inside shows exactly where the plane opened it, and the nearest
+  // inner surface behind the plane belongs to the part that contains the cut point (so it wins the depth test with
+  // its own depth). It is shaded as the plane point on the same eye ray (position + normal: flat). Open parts: hollow.
+  if (dot(u_clip.xyz, P) + u_clip.w > 0.0) discard;
+  if (!gl_FrontFacing && u_pass != 1) {
+    if ((v_flags & 32u) != 0u) discard;
+    vec3 d = P - u_eye;
+    float t = -(dot(u_clip.xyz, u_eye) + u_clip.w) / dot(u_clip.xyz, d);
+    if (!(t > 0.0 && t < 1.0)) discard;   // the plane is not between the eye and this inner surface
+    P = u_eye + d * t; Nv = u_clip.xyz; cap = true;
+  }
+#endif
   if (u_pass == 2) {   // id + distance for picking
     uint id = v_id + 1u;
-    uint q = uint(clamp(length(v_pos - u_eye) / u_far, 0.0, 1.0) * 16777215.0);   // 24-bit distance
+    uint q = uint(clamp(length(P - u_eye) / u_far, 0.0, 1.0) * 16777215.0);   // 24-bit distance
     o_col = vec4(float(id & 255u), float(id >> 8), float((q >> 8) & 255u), float(q >> 16)) * (1.0 / 255.0);
-    vec3 pn = normalize(v_n);
-    if (dot(pn, u_eye - v_pos) < 0.0) pn = -pn;
+    vec3 pn = normalize(Nv);
+    if (dot(pn, u_eye - P) < 0.0) pn = -pn;
     o_nrm = vec4(round((pn * 0.5 + 0.5) * 255.0), float(q & 255u)) * (1.0 / 255.0);
     return;
   }
-  vec3 V = normalize(u_eye - v_pos);
-  vec3 N = normalize(v_n);
+  vec3 V = normalize(u_eye - P);
+  vec3 N = normalize(Nv);
   if (dot(N, V) < 0.0) N = -N;                 // two-sided
   float nv = clamp(dot(N, V), 0.0, 1.0);
-  vec3 albedo = pow(v_mat.rgb, vec3(2.2));
+  vec3 albedo = pow(v_mat.rgb, vec3(2.2)) * (cap ? 0.8 : 1.0);   // cut faces a little darker than the surface
   // body paint: f(x) = interpolated f + (|x|^2 - interpolated |v|^2) is exact on the triangle for a sphere brush
   // (f = |x - c|^2 - r^2: its only non-linear part is |x|^2); painted where f < 0, ~1 px antialiased edge
-  vec3 bd = v_pos - u_bpC;
+  vec3 bd = P - u_bpC;
   float bf = v_bp + (dot(bd, bd) - v_q), bpw = fwidth(bf);   // derivatives outside the branch (uniform control flow)
   if (v_bp < 1e8) {
     float a = clamp(0.5 - bf / max(bpw, 1e-6), 0.0, 1.0) * u_bpCol.a;
@@ -167,11 +198,13 @@ void main() {
   float spec = pow(max(dot(N, H), 0.0), shin) * (shin + 8.0) / 25.13 * F * mix(0.25, 0.9, gloss) * max(k, 0.0);
   vec3 col = albedo * (hemi + dk * vec3(1.0, 0.96, 0.9) * 1.65 + df * vec3(0.45, 0.52, 0.65) * 0.36)
            + spec * vec3(1.0, 0.97, 0.93);
-  col += pow(1.0 - nv, 3.0) * 0.10 * vec3(0.55, 0.65, 0.85);       // cool rim for silhouettes
+  if (!cap) col += pow(1.0 - nv, 3.0) * 0.10 * vec3(0.55, 0.65, 0.85);   // cool rim for silhouettes
   if (sel) col += u_selColor * 0.18 * pow(1.0 - nv, 3.0);
   if (hov) col += vec3(0.04) + u_selColor * 0.30 * pow(1.0 - nv, 2.0);
   col = aces(col * u_exposure);
-  o_col = vec4(pow(col, vec3(1.0 / 2.2)), sel ? 0.0 : 1.0);   // alpha = selection mask (for outline)
+  // alpha = selection mask (for the outline): 0 selected, 1 not; cut faces 1/255 and 254/255 (no AO: their depth is
+  // the inner surface's)
+  o_col = vec4(pow(col, vec3(1.0 / 2.2)), cap ? (sel ? 1.0 : 254.0) / 255.0 : sel ? 0.0 : 1.0);
 }`;
 
 const FS_TRI_VS = `#version 300 es
@@ -280,15 +313,19 @@ void main() {
     o = vec4(mix(u_bg, u_selColor, ol), 1.0);   // flat, matches page --bg
     return;
   }
-  vec3 c = texture(u_color, uv).rgb;
-  if (u_aoOn > 0.5) {
+  vec4 cc = texture(u_color, uv);
+  vec3 c = cc.rgb;
+  float ma = cc.a * 255.0;
+  if (u_aoOn > 0.5 && abs(ma - 254.0) > 0.5 && abs(ma - 1.0) > 0.5) {
     float ao = aoAt(uv, d);
     c = pow(pow(c, vec3(2.2)) * mix(1.0, ao, 0.9), vec3(1.0 / 2.2));
   }
   o = vec4(mix(c, u_selColor, ol), 1.0);
 }`;
 
-const scene = compile(SCENE_VS, SCENE_FS);
+const sceneN = compile(SCENE_VS, SCENE_FS);
+const sceneC = compile(SCENE_VS, SCENE_FS.replace('#version 300 es', '#version 300 es\n#define CLIP'));   // cross-section on
+let scene = sceneN;
 const aoProg = compile(FS_TRI_VS, AO_FS);
 const blurProg = compile(FS_TRI_VS, BLUR_FS);
 const compProg = compile(FS_TRI_VS, COMP_FS);
@@ -376,6 +413,14 @@ function makeUTex(ifmt) {
 const matTex = makeUTex(gl.RGBA8UI);
 const stateTex = makeUTex(gl.R8UI);
 const stateBytes = new Uint8Array(4096);
+// Explode: parts move away from the centre of a set, each along the line from that centre to its own box centre
+// (offset = that vector x 1.5 x amount). The set is the selection (2+ parts) when the slider moves, else the whole body;
+// it stays while selecting / deselecting (moving the slider again re-targets). Offsets: RGBA32F texel per part.
+const offTex = gl.createTexture();
+gl.bindTexture(gl.TEXTURE_2D, offTex);
+gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA32F, 64, 64);
+for (const p of [gl.TEXTURE_MIN_FILTER, gl.TEXTURE_MAG_FILTER]) gl.texParameteri(gl.TEXTURE_2D, p, gl.NEAREST);
+const explode = { k: 0, c: [0, 0, 0], off: new Float32Array(4096 * 4) };   // c: centre the parts spread from
 
 // ------------------------------------------------------------------ app state
 let META, meshes, cats, NM;
@@ -470,7 +515,7 @@ function frame(t) {
 let animating = false, dynRes = true, adaptCool = 0, themeBg = [0.11, 0.122, 0.137];
 
 function resize() {
-  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const dpr = Math.min(window.devicePixelRatio || 1, DPR_MAX);
   let w = Math.round(canvas.clientWidth * dpr), h = Math.round(canvas.clientHeight * dpr);
   const maxPx = 2560 * 1600;                       // cap MSAA memory on huge displays
   if (w * h > maxPx) { const s = Math.sqrt(maxPx / (w * h)); w = Math.round(w * s); h = Math.round(h * s); }
@@ -481,8 +526,10 @@ function resize() {
 }
 
 function setSceneUniforms(pass) {
+  scene = clip.on ? sceneC : sceneN;
   const u = scene.u;
   gl.useProgram(scene.p);
+  if (clip.on) gl.uniform4fv(u.u_clip, clip.eq);
   gl.uniform1i(u.u_pass, pass);
   gl.uniform3fv(u.u_eye, cam.eye);
   gl.uniform1f(u.u_far, cam.far);
@@ -496,6 +543,8 @@ function setSceneUniforms(pass) {
   gl.uniform1i(u.u_mat, 1);
   gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, stateTex);
   gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, matTex);
+  gl.uniform1i(u.u_off, 3);
+  gl.activeTexture(gl.TEXTURE3); gl.bindTexture(gl.TEXTURE_2D, offTex);
   gl.uniform1i(u.u_bpOn, bp.ok ? 1 : 0);
   gl.uniform1i(u.u_bp, 2);   // always a float texture on this unit (a sampler on an integer texture fails the draw)
   if (!bp.tex) { bp.tex = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, bp.tex); gl.texStorage2D(gl.TEXTURE_2D, 1, gl.R32F, 1, 1); }
@@ -533,7 +582,7 @@ let LOD_PX = 0.5, lodOn = true, lodBias = 1;   // lodBias > 1 only while moving 
 const GHOST_LOD = 2;   // x-ray ghosts: translucent fresnel shells, 1 px error budget instead of 0.5 px
 function blockLevel(c, bias = 1) {
   if (!lodOn || bp.ok) return 0;   // body paint: LOD0 only (the paint distance is interpolated over LOD0 triangles)
-  const b = c.b, e = cam.eye;
+  const b = c.bx, e = cam.eye;
   const dx = Math.max(b[0] - e[0], 0, e[0] - b[3]), dy = Math.max(b[1] - e[1], 0, e[1] - b[4]), dz = Math.max(b[2] - e[2], 0, e[2] - b[5]);
   const lim = Math.max(Math.sqrt(dx * dx + dy * dy + dz * dz), cam.near) * LOD_PX * lodBias * bias * 2 * Math.tan(cam.fov / 2) / (canvas.height * renderScale);
   const E = META.lodErr;
@@ -546,7 +595,7 @@ function drawChunks(pass, vp) {
   const need = pass === 1 ? 'nGhost' : 'nSolid';
   let calls = 0, tris = 0;
   for (const c of chunksGL) {
-    if (!c[need] || boxOut(P, c.b)) continue;
+    if (!c[need] || boxOut(P, c.bx) || clipOut(c.bx)) continue;
     const L = blockLevel(c, pass === 1 ? GHOST_LOD : 1);
     if (bp.ok) gl.uniform1i(scene.u.u_vbase, c.vbase);
     gl.bindVertexArray(c.vaos[L]);
@@ -584,8 +633,8 @@ function sceneRect(W, H) {
     }
     return true;
   };
-  let ok = rectOn;
-  for (let i = 0; ok && i < NM; i++) if (stateBytes[i] & 3) ok = add(meshes[i].b);
+  let ok = rectOn && !explode.k;   // exploded: strokes move with their parts (paint.box is at rest)
+  for (let i = 0; ok && i < NM; i++) if (stateBytes[i] & 3 && !clipOut(meshes[i].b)) ok = add(meshes[i].b);
   if (ok && paint.box) ok = add(paint.box);
   let r = full;
   if (ok) {
@@ -625,7 +674,7 @@ function render() {
   gl.uniformMatrix4fv(scene.u.u_vp, false, cam.vp);
   gl.uniform3fv(scene.u.u_bmin, META.bmin);
   gl.uniform3fv(scene.u.u_scale, META.scale);
-  gl.enable(gl.CULL_FACE);
+  if (!clip.on) gl.enable(gl.CULL_FACE);   // cross-section: back faces make the cut faces
   drawChunks(0, cam.vp);
   gl.disable(gl.CULL_FACE);
   drawPaint();
@@ -774,7 +823,7 @@ function doPick(cx, cy, resolve) {
   gl.uniformMatrix4fv(scene.u.u_vp, false, vp);
   gl.uniform3fv(scene.u.u_bmin, META.bmin);
   gl.uniform3fv(scene.u.u_scale, META.scale);
-  gl.enable(gl.CULL_FACE);
+  if (!clip.on) gl.enable(gl.CULL_FACE);   // cross-section: back faces make the cut faces
   drawChunks(2, vp);
   gl.disable(gl.CULL_FACE);
   gl.bindBuffer(gl.PIXEL_PACK_BUFFER, pickPbo);
@@ -830,7 +879,7 @@ function recomputeState() {
       else if (mode) mode = 2;
       if (mode === 2) anyGhost = true;
     }
-    stateBytes[i] = mode | (selMask[i] ? 4 : 0) | (hoverIds && hoverIds.has(i) ? 8 : 0) | (bp.on && bp.hair[i] ? 16 : 0);
+    stateBytes[i] = mode | (selMask[i] ? 4 : 0) | (hoverIds && hoverIds.has(i) ? 8 : 0) | (bp.on && bp.hair[i] ? 16 : 0) | (meshes[i].op ? 32 : 0);
   }
   gl.bindTexture(gl.TEXTURE_2D, stateTex);
   gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
@@ -864,6 +913,7 @@ function select(s, opts = {}) {
   else if (opts.xray) xray = true;
   recomputeState();
   showInfo();
+  histSync('sel', !!sel);
   if (opts.focus && sel) focusIds(sel.ids);
   if (sel && opts.reveal !== false) revealInTree();
   renderList();
@@ -895,10 +945,9 @@ function navGo(dir) {
 function updateNavUI() {
   $('#nBack').disabled = !nav.back.length;
   $('#nFwd').disabled = !nav.fwd.length;
-  $('#nFocus').disabled = !sel && !nav.back.length;
 }
-// frame the selection; with nothing selected, bring back the last selection
-function focusOrRecall() { if (sel) focusIds(sel.ids); else navGo(-1); }
+// Framing target everywhere: the selection, else what is shown (an isolated set stays the subject after deselecting).
+function focusSubject() { focusBox(sel ? bboxOf(sel.ids) : shownBox()); }
 function setPreview(ids) { preview = ids; recomputeState(); }
 function selectMesh(i, opts) { select({ kind: 'mesh', name: meshes[i].n, ids: [i], mesh: i }, opts); }
 function selectNode(treeKey, node, opts) {
@@ -909,13 +958,74 @@ function selectCat(k, opts) {
   const ids = []; for (let i = 0; i < NM; i++) if (meshes[i].k === k) ids.push(i);
   select({ kind: 'cat', name: cats[k].label, ids, cat: k }, opts);
 }
-function bboxOf(ids) {
-  const b = [Infinity, Infinity, Infinity, -Infinity, -Infinity, -Infinity];
+function bboxOf(ids, rest = false) {
+  const b = [Infinity, Infinity, Infinity, -Infinity, -Infinity, -Infinity], o = explode.off;
   for (const i of ids) {
     const mb = meshes[i].b;
-    for (let k = 0; k < 3; k++) { b[k] = Math.min(b[k], mb[k]); b[k + 3] = Math.max(b[k + 3], mb[k + 3]); }
+    for (let k = 0; k < 3; k++) {
+      const d = rest ? 0 : o[i * 4 + k];
+      b[k] = Math.min(b[k], mb[k] + d); b[k + 3] = Math.max(b[k + 3], mb[k + 3] + d);
+    }
   }
   return b;
+}
+// Explode: every part moves away from the centre c (the middle of what is shown when the slider moved), by k * 1.5
+// times its distance from it.
+function setExplode(k, c = explode.c) {
+  explode.k = k; explode.c = c;
+  const o = explode.off, s = 1.5 * k;
+  for (let i = 0; i < NM; i++) {   // w: depth-priority level, kept
+    const mb = meshes[i].b;
+    for (let a = 0; a < 3; a++) o[i * 4 + a] = ((mb[a] + mb[a + 3]) / 2 - c[a]) * s;
+  }
+  gl.bindTexture(gl.TEXTURE_2D, offTex);
+  gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 64, 64, gl.RGBA, gl.FLOAT, o);
+  for (const c of chunksGL) chunkBox(c);
+  stateVer++;   // pick snapshot + scene rect
+  requestRender();
+}
+// Cross-section: one plane (sagittal / coronal / axial, or facing the current view) removing one side. Choosing a
+// direction removes the half facing the camera; Flip keeps the other side. The Cut slider spans what is shown (the
+// isolated / visible parts, not the whole body), measured when the plane is set.
+const CLIP_N = { sag: [1, 0, 0], cor: [0, 1, 0], axi: [0, 0, 1] };
+const clip = { on: false, mode: 'sag', pos: 0.5, flip: false, n: [1, 0, 0], eq: [0, 0, 0, 0] };
+function setClip(o) {
+  Object.assign(clip, o);
+  const b = shownBox();
+  if (o.mode && !o.n) {
+    const a = o.mode === 'view' ? cam.fwd.map((x) => -x) : CLIP_N[o.mode];
+    const toEye = V3.sub(cam.eye, [(b[0] + b[3]) / 2, (b[1] + b[4]) / 2, (b[2] + b[5]) / 2]);
+    clip.n = V3.dot(a, toEye) < 0 ? a.map((x) => -x) : a;   // normal points to the removed side
+    clip.flip = false;
+  }
+  const n = clip.flip ? clip.n.map((x) => -x) : clip.n;
+  let lo = Infinity, hi = -Infinity;
+  for (let k = 0; k < 8; k++) {
+    const d = n[0] * b[k & 1 ? 3 : 0] + n[1] * b[k & 2 ? 4 : 1] + n[2] * b[k & 4 ? 5 : 2];
+    lo = Math.min(lo, d); hi = Math.max(hi, d);
+  }
+  const c = clip.flip ? hi - (hi - lo) * clip.pos : lo + (hi - lo) * clip.pos;   // the slider moves the plane the same way after Flip
+  clip.eq = [n[0], n[1], n[2], -c];
+  document.querySelectorAll('#clipAxis [data-clip]').forEach((x) => x.classList.toggle('on', x.dataset.clip === (clip.on ? clip.mode : 'off')));
+  $('#clipFlip').classList.toggle('on', clip.flip);
+  $('#clipPos').disabled = !clip.on;
+  $('#clipPos').value = Math.round(clip.pos * 1000);
+  $('#clipV').textContent = clip.on ? `${Math.round((hi - lo) * clip.pos)} mm` : '';
+  stateVer++;   // pick snapshot + scene rect
+  requestRender();
+}
+function clipOut(b) {   // box entirely on the removed side
+  if (!clip.on) return false;
+  const [x, y, z, w] = clip.eq;
+  return x * (x > 0 ? b[0] : b[3]) + y * (y > 0 ? b[1] : b[4]) + z * (z > 0 ? b[2] : b[5]) + w > 0;
+}
+function chunkBox(c) {   // block box grown by the explode offsets of its parts (culling, LOD, scene rect)
+  c.bx = c.b.slice();
+  if (!explode.k) return;
+  const o = explode.off;
+  for (let i = c.m0; i < c.m1; i++) for (let a = 0; a < 3; a++) {
+    c.bx[a] = Math.min(c.bx[a], c.b[a] + o[i * 4 + a]); c.bx[a + 3] = Math.max(c.bx[a + 3], c.b[a + 3] + o[i * 4 + a]);
+  }
 }
 function focusBox(b) {
   const c = [(b[0] + b[3]) / 2, (b[1] + b[4]) / 2, (b[2] + b[5]) / 2];
@@ -936,7 +1046,12 @@ function setView(name) {
   cam.g.yaw = y; cam.g.pitch = v[1]; cam.rate = 7;
   requestRender();
 }
-function resetView() { setView('front'); focusBox(bodyBox()); }
+function resetView() { setView('front'); focusBox(shownBox()); }
+function shownBox(rest = false) {   // parts on screen (solid or x-ray; with explode offsets unless rest); the whole body when nothing is
+  const ids = [];
+  for (let i = 0; i < NM; i++) if (stateBytes[i] & 3) ids.push(i);
+  return ids.length ? bboxOf(ids, rest) : bodyBox();
+}
 function bodyBox() {
   const mn = META.bmin, s = META.scale;
   return [mn[0], mn[1], mn[2], mn[0] + s[0] * 65535, mn[1] + s[1] * 65535, mn[2] + s[2] * 65535];
@@ -959,20 +1074,28 @@ layout(location=2) in vec4 a_col;
 layout(location=3) in uint a_id;
 uniform mat4 u_vp;
 uniform highp usampler2D u_state;
+uniform highp sampler2D u_off;
+uniform vec3 u_eye;
 out vec3 v_n; out vec3 v_pos; flat out vec4 v_col; flat out uint v_flags;
 void main() {
-  uint st = texelFetch(u_state, ivec2(int(a_id & 63u), int(a_id >> 6)), 0).r;
+  ivec2 tc = ivec2(int(a_id & 63u), int(a_id >> 6));
+  uint st = texelFetch(u_state, tc, 0).r;
   if ((st & 3u) != 1u) { gl_Position = vec4(0.0, 0.0, 2.0, 1.0); return; }
-  v_n = a_n; v_pos = a_pos; v_col = a_col; v_flags = st;
-  gl_Position = u_vp * vec4(a_pos, 1.0);
+  vec4 o = texelFetch(u_off, tc, 0);
+  vec3 p = a_pos + o.xyz;   // strokes are stored at rest; they move with their part (explode, depth priority)
+  p += (u_eye - p) * (o.w * 2.5e-5);
+  v_n = a_n; v_pos = p; v_col = a_col; v_flags = st;
+  gl_Position = u_vp * vec4(p, 1.0);
 }`;
 const PAINT_FS = `#version 300 es
 precision highp float; precision highp int;
 in vec3 v_n; in vec3 v_pos; flat in vec4 v_col; flat in uint v_flags;
 uniform vec3 u_eye, u_key;
 uniform int u_blend;   // 1: translucent stroke (alpha = opacity, blended; dest alpha kept)
+uniform vec4 u_clip;   // cross-section (0: off)
 out vec4 o_col;
 void main() {
+  if (dot(u_clip.xyz, v_pos) + u_clip.w > 0.0) discard;
   vec3 N = normalize(v_n), V = normalize(u_eye - v_pos);
   if (dot(N, V) < 0.0) N = -N;
   vec3 c = pow(v_col.rgb, vec3(2.2));
@@ -1141,8 +1264,11 @@ function drawPaint() {
   gl.uniform3fv(paintProg.u.u_eye, cam.eye);
   gl.uniform3fv(paintProg.u.u_key, V3.norm(V3.add(V3.add(V3.scale(cam.right, -0.6), V3.scale(cam.up, 0.7)), V3.scale(cam.fwd, -0.5))));
   gl.uniform1i(paintProg.u.u_state, 0);
+  gl.uniform1i(paintProg.u.u_off, 3);
+  gl.uniform4fv(paintProg.u.u_clip, clip.on ? clip.eq : [0, 0, 0, 0]);
   gl.uniform1i(paintProg.u.u_blend, 0);
   gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, stateTex);
+  gl.activeTexture(gl.TEXTURE3); gl.bindTexture(gl.TEXTURE_2D, offTex);
   gl.enable(gl.POLYGON_OFFSET_FILL); gl.polygonOffset(-1, -2);
   gl.depthFunc(gl.LEQUAL);
   gl.bindVertexArray(paint.vao);
@@ -1339,8 +1465,9 @@ function setPaintMode(on, erase = paint.erase) {
   $('#dErase').classList.toggle('on', on && erase);
   if (!bp.on) {
     document.body.classList.toggle('drawing', on);
-    $('#drawhint').textContent = on ? (erase ? 'Erasing · drag over strokes · right-drag or Space+drag rotate · Esc to exit'
-      : 'Drawing · drag to paint · right-drag or Space+drag rotate · Ctrl+Z / Ctrl+Shift+Z · Esc to exit') : '';
+    $('#drawhint').textContent = !on ? '' : TOUCH ? `${erase ? 'Erasing' : 'Drawing'} · one finger ${erase ? 'erases' : 'draws'} · two fingers rotate / zoom`
+      : erase ? 'Erasing · drag over strokes · right-drag or Space+drag rotate · Esc to exit'
+      : 'Drawing · drag to paint · right-drag or Space+drag rotate · Ctrl+Z / Ctrl+Shift+Z · Esc to exit';
   }
   updatePaintUI();
 }
@@ -1357,10 +1484,11 @@ function paintSample(r, ctx = paintCtx()) {
   if (r === undefined) return;
   if (ctx.erase) {
     if (!r) return;
-    const rad2 = (ctx.w * 1.5) ** 2, before = paint.strokes.length;
+    const rad2 = (ctx.w * 1.5) ** 2, before = paint.strokes.length, o = explode.off, q = r.id * 4;
+    const P = [r.point[0] - o[q], r.point[1] - o[q + 1], r.point[2] - o[q + 2]];   // at rest, like the strokes
     paint.strokes = paint.strokes.filter((s) => {
       for (let i = 0; i < s.p.length; i += 7) {
-        const dx = s.p[i] - r.point[0], dy = s.p[i + 1] - r.point[1], dz = s.p[i + 2] - r.point[2];
+        const dx = s.p[i] - P[0], dy = s.p[i + 1] - P[1], dz = s.p[i + 2] - P[2];
         if (dx * dx + dy * dy + dz * dz < rad2 + (s.w / 2) ** 2) { ctx.act.strokes.push(s); return false; }
       }
       return true;
@@ -1370,7 +1498,7 @@ function paintSample(r, ctx = paintCtx()) {
     return;
   }
   if (!r || !selMask[r.id]) { paint.cur = null; return; }     // pen-up off the selection
-  const p = r.point, s = paint.cur;
+  const q = r.id * 4, p = [r.point[0] - explode.off[q], r.point[1] - explode.off[q + 1], r.point[2] - explode.off[q + 2]], s = paint.cur;
   if (s) {
     const n = s.p.length - 7, d = Math.hypot(p[0] - s.p[n], p[1] - s.p[n + 1], p[2] - s.p[n + 2]);
     if (d < s.w * 0.3) return;
@@ -1428,7 +1556,7 @@ function takeSnap() {
   gl.uniformMatrix4fv(scene.u.u_vp, false, vp);
   gl.uniform3fv(scene.u.u_bmin, META.bmin);
   gl.uniform3fv(scene.u.u_scale, META.scale);
-  gl.enable(gl.CULL_FACE);
+  if (!clip.on) gl.enable(gl.CULL_FACE);   // cross-section: back faces make the cut faces
   drawChunks(2, vp);
   gl.disable(gl.CULL_FACE);
   gl.bindBuffer(gl.PIXEL_PACK_BUFFER, snap.pbo);
@@ -1763,7 +1891,8 @@ function setBpMode(on, erase = bp.erase) {
   bp.on = on; bp.erase = erase;
   document.body.classList.toggle('drawing', on || paint.on);
   $('#bpPaint').classList.toggle('on', on && !erase); $('#bpErase').classList.toggle('on', on && erase);
-  if (on) $('#drawhint').textContent = (erase ? 'Erasing' : 'Painting') + ' skin · left-drag · right-drag or Space+drag rotate · Ctrl+Z / Ctrl+Shift+Z · Esc to exit';
+  if (on) $('#drawhint').textContent = (erase ? 'Erasing' : 'Painting') + ' skin · ' + (TOUCH ? 'one finger paints · two fingers rotate / zoom'
+    : 'left-drag · right-drag or Space+drag rotate · Ctrl+Z / Ctrl+Shift+Z · Esc to exit');
   else if (!paint.on) $('#drawhint').textContent = '';
   if (!on) $('#bpRing').style.display = 'none';
   if (was !== on) recomputeState();   // hair: not pickable while painting
@@ -1841,6 +1970,7 @@ let TREES = [];   // [{key, label, field, skip, nodes}] from meta
 const list = $('#list');
 function esc(s) { return s.replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c])); }
 function renderList() {
+  syncPeel();
   $('#treeKind').style.display = tab === 'tree' && !query && TREES.length > 1 ? '' : 'none';
   $('#treeKind').textContent = (TREES.find((t) => t.key === treeKey) || {}).label || '';
   if (query) return renderSearch();
@@ -1944,6 +2074,7 @@ list.addEventListener('click', (e) => {
   if (row.dataset.cat) selectCat(+row.dataset.cat, { reveal: false });
   else if (row.dataset.node) selectNode(treeKey, +row.dataset.node, { reveal: false, xray: true });
   else if (row.dataset.snode) selectNode(row.dataset.stree, +row.dataset.snode, { focus: true, xray: true });
+  if (NARROW.matches) setPanels(false, true);
 });
 list.addEventListener('dblclick', (e) => {
   const row = e.target.closest('.row');
@@ -2153,6 +2284,8 @@ function isolateSel() {
   if (!sel) return;
   const cur = isoEntryFor(sel);
   if (cur) { unhide(cur); return; }
+  takeOutOfHidden(sel);   // isolate = show only these: a hidden selection is shown for good
+  syncHidden();
   const inSel = new Uint8Array(NM);
   for (const i of sel.ids) inSel[i] = 1;
   const ids = [];
@@ -2167,15 +2300,18 @@ function isolateSel() {
 }
 function unhideSel() {   // take just the selected parts out of every Hidden entry (an isolate keeps hiding the rest)
   if (!sel) return;
+  takeOutOfHidden(sel);
+  syncHidden(); renderHidden(); recomputeState(); showInfo();
+}
+function takeOutOfHidden(s) {
   const inSel = new Uint8Array(NM);
-  for (const i of sel.ids) inSel[i] = 1;
+  for (const i of s.ids) inSel[i] = 1;
   for (const h of hiddenList) {
     const n = h.ids.length;
     h.ids = h.ids.filter((i) => !inSel[i]);
-    if (h.iso && h.ids.length < n) h.name += `, ${sel.name}`;
+    if (h.iso && h.ids.length < n) h.name += `, ${s.name}`;
   }
   for (let k = hiddenList.length - 1; k >= 0; k--) if (!hiddenList[k].ids.length) hiddenList.splice(k, 1);
-  syncHidden(); renderHidden(); recomputeState(); showInfo();
 }
 function unhideAll() { hiddenList.length = 0; syncHidden(); renderHidden(); recomputeState(); }
 function renderHidden() {
@@ -2216,22 +2352,183 @@ $('#aClear').onclick = () => select(null);
 $('#nBack').onclick = () => navGo(-1);
 $('#nFwd').onclick = () => navGo(1);
 $('#nHome').onclick = () => resetView();
-$('#nFocus').onclick = focusOrRecall;
-// collapsible sidebars (remembered)
+$('#nFocus').onclick = focusSubject;
+// collapsible sidebars (remembered). Narrow screens: the left panel is a drawer over the view (not remembered) and
+// the right one a bottom sheet with three heights (CSS): peek (name + actions), half, full.
+const NARROW = matchMedia('(max-width: 900px)');
+const hist = [];   // back-gesture entries (see histSync)
+let histSkip = 0, histClosing = false;
+const LAND = matchMedia('(max-width: 900px) and (orientation: landscape) and (max-height: 520px)');   // phone on its side: sheet = side panel
+let sheet = 0;
+function setSheet(s) {
+  sheet = s;
+  histSync('sheet', s > 0 && !LAND.matches);
+  document.body.classList.toggle('sheet-half', s === 1);
+  document.body.classList.toggle('sheet-full', s === 2);
+  if (!s) $('#insp').scrollTop = 0;
+  if (META) requestRender();
+}
 function setPanels(left, right) {
-  document.body.classList.toggle('hide-left', !left);
-  document.body.classList.toggle('hide-right', !right);
+  const b = document.body.classList;
+  if (NARROW.matches) {
+    b.remove('hide-left', 'hide-right');
+    b.toggle('side-open', left);
+    $('#tRight').classList.remove('on');
+    histSync('drawer', left);
+    return;
+  }
+  b.remove('side-open');
+  b.toggle('hide-left', !left);
+  b.toggle('hide-right', !right);
   $('#tLeft').classList.toggle('on', !left);
   $('#tRight').classList.toggle('on', !right);
   try { localStorage.setItem('anatomy-panels', JSON.stringify([left, right])); } catch (_) { /* storage disabled */ }
   if (META) requestRender();
 }
-const panelsOpen = () => [!document.body.classList.contains('hide-left'), !document.body.classList.contains('hide-right')];
+const panelsOpen = () => NARROW.matches ? [document.body.classList.contains('side-open'), true]
+  : [!document.body.classList.contains('hide-left'), !document.body.classList.contains('hide-right')];
 $('#tLeft').onclick = () => { const [l, r] = panelsOpen(); setPanels(!l, r); };
-$('#tRight').onclick = () => { const [l, r] = panelsOpen(); setPanels(l, !r); };
-try { const p = JSON.parse(localStorage.getItem('anatomy-panels') || '[true,true]'); setPanels(p[0] !== false, p[1] !== false); } catch (_) { setPanels(true, true); }
+$('#tRight').onclick = () => { if (NARROW.matches) return setSheet(sheet ? 0 : 1); const [l, r] = panelsOpen(); setPanels(l, !r); };
+$('#scrim').onclick = () => setPanels(false, true);
+function initPanels() {
+  if (NARROW.matches) return setPanels(false, true);
+  try { const p = JSON.parse(localStorage.getItem('anatomy-panels') || '[true,true]'); setPanels(p[0] !== false, p[1] !== false); } catch (_) { setPanels(true, true); }
+}
+initPanels();
+NARROW.addEventListener('change', initPanels);
+const onLand = () => setSheet(LAND.matches ? 1 : 0);
+if (LAND.matches) onLand();
+LAND.addEventListener('change', onLand);
+{ // sheet handle: drag to resize, release snaps to the nearest height; tap toggles peek / half
+  const g = $('#grab'), insp = $('#insp');
+  let d = null;
+  g.addEventListener('pointerdown', (e) => {
+    try { g.setPointerCapture(e.pointerId); } catch (_) { /* synthetic pointer */ }
+    d = { y: e.clientY, h: insp.offsetHeight, moved: false };
+    insp.style.transition = 'none';
+  });
+  g.addEventListener('pointermove', (e) => {
+    if (!d) return;
+    const dy = d.y - e.clientY;
+    if (Math.abs(dy) > 6) d.moved = true;
+    if (d.moved) insp.style.height = `${Math.max(60, Math.min(innerHeight - 40, d.h + dy))}px`;
+  });
+  const end = () => {
+    if (!d) return;
+    const h = insp.offsetHeight, snaps = [112, 0.48 * innerHeight, innerHeight - 64];
+    insp.style.transition = insp.style.height = '';
+    setSheet(!d.moved ? (sheet ? 0 : 1) : snaps.reduce((k, v, i) => (Math.abs(v - h) < Math.abs(snaps[k] - h) ? i : k), 0));
+    d = null;
+  };
+  g.addEventListener('pointerup', end);
+  g.addEventListener('pointercancel', end);
+}
 document.querySelectorAll('#insp [data-view]').forEach((b) => (b.onclick = () => setView(b.dataset.view)));
 $('#bAll').onclick = showAll;
+// Peel: outermost layer shown; the layers outside it are hidden (by system, outside -> in). The slider follows the
+// system toggles: it sits at the outermost layer that has a visible system.
+const PEEL = [['Skin', ['regions']], ['Muscles', ['muscular', 'attach']], ['Vessels, nerves', ['arterial', 'venous', 'nerves']],
+  ['Organs', ['cardiac', 'respiratory', 'digestive', 'urogenital', 'glands', 'sense', 'cns']], ['Joints', ['joints']], ['Bones', []]];
+let peelCats = [];   // per layer: category indices of this dataset
+function setPeel(p) {
+  peelCats.forEach((ks, j) => ks.forEach((k) => (catMode[k] = j < p ? 0 : 1)));
+  recomputeState(); renderList();
+}
+function syncPeel() {
+  if (!peelCats.length) return;
+  let p = peelCats.findIndex((ks) => ks.some((k) => catMode[k]));
+  if (p < 0) p = peelCats.length - 1;
+  $('#peel').value = p; $('#peelV').textContent = PEEL[p][0];
+}
+$('#peel').oninput = () => setPeel(+$('#peel').value);
+$('#clipAxis').addEventListener('click', (e) => {
+  const b = e.target.closest('[data-clip]');
+  if (b) setClip(b.dataset.clip === 'off' ? { on: false } : { on: true, mode: b.dataset.clip });
+});
+$('#clipFlip').onclick = () => setClip({ flip: !clip.flip });
+$('#clipPos').oninput = () => setClip({ pos: +$('#clipPos').value / 1000 });
+$('#explode').oninput = () => {
+  const v = +$('#explode').value;
+  $('#explodeV').textContent = `${v}%`;
+  const b = shownBox(true);
+  setExplode(v / 100, [(b[0] + b[3]) / 2, (b[1] + b[4]) / 2, (b[2] + b[5]) / 2]);
+  focusBox(shownBox());   // keep what is shown in view as it spreads / gathers
+};
+
+// View state (camera, selection, hidden, systems, x-ray, explode): kept in sessionStorage when the GPU context is lost
+// (mobile browsers drop it in the background, drivers reset), then the page reloads and restores it. The data comes
+// back from the offline cache.
+function viewState() {
+  return { cam: camPose(), sel, xray, catMode: catMode.slice(), hidden: hiddenList, explode: [explode.k, explode.c],
+    clip: { on: clip.on, mode: clip.mode, pos: clip.pos, flip: clip.flip, n: clip.n } };
+}
+function applyViewState(v) {
+  v.catMode.forEach((m, k) => (catMode[k] = m));
+  hiddenList.push(...v.hidden); syncHidden(); renderHidden();
+  navRestoring = true; select(v.sel, { reveal: false }); navRestoring = false;
+  xray = v.xray;
+  if (v.explode[0]) {
+    $('#explode').value = Math.round(v.explode[0] * 100); $('#explodeV').textContent = `${$('#explode').value}%`;
+    setExplode(...v.explode);
+  }
+  if (v.clip.on) setClip(v.clip);
+  Object.assign(cam.g, v.cam); Object.assign(cam, { target: v.cam.target.slice(), dist: v.cam.dist, yaw: v.cam.yaw, pitch: v.cam.pitch });
+  recomputeState(); showInfo(); renderList();
+}
+canvas.addEventListener('webglcontextlost', (e) => {
+  e.preventDefault();
+  const now = Date.now(), recent = JSON.parse(sessionStorage.getItem('anatomy-reloads') || '[]').filter((t) => now - t < 60000);
+  if (recent.length >= 2) fatal('The graphics context keeps getting lost (GPU driver or memory). Reload the page to try again.');
+  try {
+    sessionStorage.setItem('anatomy-reloads', JSON.stringify([...recent, now]));
+    if (META) sessionStorage.setItem('anatomy-view', JSON.stringify(viewState()));
+  } catch (_) { /* storage full / disabled: reload without the view */ }
+  location.reload();
+});
+
+// Narrow screens: the phone's back gesture closes the drawer, then the expanded sheet, then the selection. Each one
+// that opens pushes a history entry; closing it from the UI consumes that entry again.
+function histSync(name, open) {
+  if (!NARROW.matches || histClosing) return;
+  const k = hist.lastIndexOf(name);
+  if (open && k < 0) { hist.push(name); history.pushState({ av: hist.length }, ''); }
+  else if (!open && k >= 0) {
+    hist.splice(k, 1);
+    if (k === hist.length) { histSkip++; history.back(); }   // was the newest entry: drop it (else it stays as a no-op)
+  }
+}
+window.addEventListener('popstate', () => {
+  if (histSkip) { histSkip--; return; }
+  const name = hist.pop();
+  histClosing = true;
+  if (name === 'drawer') setPanels(false, true);
+  else if (name === 'sheet') setSheet(0);
+  else if (name === 'sel') select(null);
+  histClosing = false;
+});
+
+// long press (touch): select the part under the finger and offer its actions
+const ctxm = $('#ctxm');
+function longPress(x, y, px, py) {
+  if (drag) drag.moved = true;   // not a tap
+  pick(x, y).then((r) => {
+    if (!r) return;
+    if (!selMask[r.id]) selectMesh(r.id);
+    if (navigator.vibrate) navigator.vibrate(10);
+    $('#ctxUnhide').hidden = !$('#ihid').offsetParent;
+    ctxm.style.display = 'flex';
+    ctxm.style.left = `${Math.min(px, innerWidth - ctxm.offsetWidth - 8)}px`;
+    ctxm.style.top = `${Math.max(8, Math.min(py - ctxm.offsetHeight - 16, innerHeight - ctxm.offsetHeight - 8))}px`;
+  });
+}
+ctxm.addEventListener('click', (e) => { const b = e.target.closest('[data-a]'); if (b) $('#' + b.dataset.a).click(); ctxm.style.display = 'none'; });
+document.addEventListener('pointerdown', (e) => { if (!ctxm.contains(e.target)) ctxm.style.display = 'none'; }, true);
+
+if (document.fullscreenEnabled) {
+  $('#tFull').hidden = false;
+  $('#tFull').onclick = () => (document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen());
+  document.addEventListener('fullscreenchange', () => { $('#tFull').classList.toggle('on', !!document.fullscreenElement); requestRender(); });
+}
 // theme: CSS variables drive the UI; the canvas background follows --bg
 function applyTheme(t) {
   document.documentElement.dataset.theme = t;
@@ -2314,9 +2611,39 @@ customEl.oninput = () => {
   if (sel && (!paint.on || paint.erase)) setPaintMode(true, false);
 };
 
+// Mini bar (narrow screens, drawing / painting with the panels closed): stand-ins for the panel controls. Buttons click
+// their target (data-p), ranges drive it; on / disabled / value / text (data-t) are copied back when the targets change.
+{
+  const mini = $('#mini');
+  $('#miniCols').innerHTML = PAINT_COLORS.map((c) => `<button data-p='#dColors [data-col="${c}"]' style="background:${c}"></button>`).join('');
+  const all = mini.querySelectorAll('[data-p], [data-t]');
+  const sync = () => {
+    mini.dataset.m = bp.on ? 'bp' : 'draw';
+    for (const el of all) {
+      const t = $(el.dataset.p || el.dataset.t);
+      if (el.dataset.t) el.textContent = t.textContent;
+      else if (el.type === 'range') Object.assign(el, { min: t.min, max: t.max, value: t.value });
+      else { el.classList.toggle('on', t.classList.contains('on')); el.disabled = t.disabled; }
+    }
+  };
+  const obs = new MutationObserver(() => { if (!sync.q) sync.q = requestAnimationFrame(() => { sync.q = 0; sync(); }); });
+  for (const el of all) obs.observe($(el.dataset.p || el.dataset.t), { attributes: true, childList: true, characterData: true, subtree: true });
+  mini.onclick = (e) => {
+    const b = e.target.closest('button');
+    if (!b) return;
+    if (b.dataset.a === 'done') { setBpMode(false); setPaintMode(false); }
+    else if (b.dataset.a === 'fold') mini.classList.toggle('folded');
+    else $(b.dataset.p).click();
+  };
+  mini.oninput = (e) => { const t = $(e.target.dataset.p); t.value = e.target.value; t.dispatchEvent(new Event('input')); };
+  sync();
+}
 // ------------------------------------------------------------------ input (canvas-local coordinates)
+// Touch: one finger rotates (paints in draw / paint mode), two fingers pan + pinch-zoom (rotate + zoom while painting),
+// tap selects, double-tap focuses. A touch stroke starts after a short hold or move, so a second finger landing
+// right after the first never leaves a dab.
 const pointers = new Map();
-let drag = null, lastPinch = null;
+let drag = null, lastPinch = null, lastTap = null, lastPointerType = 'mouse';
 const tip = $('#tip');
 const local = (e) => { const r = canvas.getBoundingClientRect(); return [e.clientX - r.left, e.clientY - r.top]; };
 canvas.addEventListener('contextmenu', (e) => e.preventDefault());
@@ -2325,40 +2652,50 @@ canvas.addEventListener('pointerdown', (e) => {
   try { canvas.setPointerCapture(e.pointerId); } catch (_) { /* synthetic / already released pointer */ }
   const [x, y] = local(e);
   pointers.set(e.pointerId, { x, y });
+  lastPointerType = e.pointerType;
+  const touch = e.pointerType === 'touch';
   const rotKey = spaceDown || e.altKey;   // hold Space / Alt to rotate with the left button while drawing
   const painting = (paint.on || bp.on) && e.button === 0 && !e.shiftKey && !rotKey && pointers.size === 1;
   // in paint mode: left paints, right rotates, middle/shift pans; otherwise left rotates, right/middle/shift pans
   const pan = e.button === 1 || e.shiftKey || (!paint.on && !bp.on && e.button === 2);
-  drag = { x, y, x0: x, y0: y, t: performance.now(), btn: e.button, pan, painting, moved: false };
+  if (pointers.size > 1 && drag) { drag.pend = false; drag.moved = true; clearTimeout(drag.lp); return; }
+  drag = { x, y, x0: x, y0: y, t: performance.now(), btn: e.button, pan, painting: painting && !touch,
+    pend: painting && touch, slop: touch ? 10 : 4, moved: false };
   lastPinch = null;
-  if (painting) {
-    paint.gesture++; paint.lastScreen = null; paint.act = null;
-    const then = bp.on ? bpBegin : null;   // stroke boundaries stay in order with buffered samples
-    if (snap.pending) snap.buf.push({ up: true, then }); else { paint.cur = null; if (then) then(); }
-    tip.style.display = 'none';
-    paintTo(x, y);
-  }
+  if (drag.painting) beginStroke(x, y);
+  else if (touch && !paint.on && !bp.on) drag.lp = setTimeout(() => longPress(x, y, e.clientX, e.clientY), 500);
 });
+function beginStroke(x, y) {
+  paint.gesture++; paint.lastScreen = null; paint.act = null;
+  const then = bp.on ? bpBegin : null;   // stroke boundaries stay in order with buffered samples
+  if (snap.pending) snap.buf.push({ up: true, then }); else { paint.cur = null; if (then) then(); }
+  tip.style.display = 'none';
+  paintTo(x, y);
+}
+function orbitBy(dx, dy) {
+  cam.g.yaw -= dx * 0.006;
+  cam.g.pitch = Math.max(-Math.PI / 2 + 0.001, Math.min(Math.PI / 2 - 0.001, cam.g.pitch + dy * 0.006));
+  cam.rate = 22;
+  requestRender();
+}
 canvas.addEventListener('pointermove', (e) => {
   const [x, y] = local(e);
   const p = pointers.get(e.pointerId);
   if (p) { p.x = x; p.y = y; }
-  if (pointers.size === 2) { if (drag) drag.painting = false; pinch(); return; }
+  if (pointers.size === 2) { if (drag) drag.painting = drag.pend = false; pinch(); return; }
   if (drag && pointers.size === 1) {
+    if (drag.pend && (Math.hypot(x - drag.x0, y - drag.y0) > 6 || performance.now() - drag.t > 90)) {
+      drag.pend = false; drag.painting = true; beginStroke(drag.x0, drag.y0);
+    }
     if (drag.painting) { drag.moved = true; paintTo(x, y); if (bp.on) bpRing(x, y); return; }
+    if (drag.pend) return;
     const dx = x - drag.x, dy = y - drag.y;
     drag.x = x; drag.y = y;
-    if (Math.hypot(x - drag.x0, y - drag.y0) > 4) drag.moved = true;
+    if (Math.hypot(x - drag.x0, y - drag.y0) > drag.slop) { drag.moved = true; clearTimeout(drag.lp); }
     if (!drag.moved) return;
     tip.style.display = 'none';
     if (bp.on) bpRing(null);
-    if (drag.pan) panBy(dx, dy);
-    else {
-      cam.g.yaw -= dx * 0.006;
-      cam.g.pitch = Math.max(-Math.PI / 2 + 0.001, Math.min(Math.PI / 2 - 0.001, cam.g.pitch + dy * 0.006));
-      cam.rate = 22;
-      requestRender();
-    }
+    if (drag.pan) panBy(dx, dy); else orbitBy(dx, dy);
     return;
   }
   if (!pointers.size && bp.on) bpRing(x, y);
@@ -2366,6 +2703,8 @@ canvas.addEventListener('pointermove', (e) => {
 });
 function endPointer(e) {
   pointers.delete(e.pointerId);
+  if (drag) clearTimeout(drag.lp);
+  if (drag && drag.pend && !pointers.size) { drag.pend = false; drag.painting = true; beginStroke(drag.x0, drag.y0); }   // tap = dab
   if (drag && drag.painting) {
     paint.lastScreen = null;
     if (bp.on) { if (snap.pending) snap.buf.push({ up: true, then: bpEnd }); else bpEnd(); }
@@ -2373,6 +2712,11 @@ function endPointer(e) {
   } else if (drag && !drag.moved && pointers.size === 0 && e.type === 'pointerup' && performance.now() - drag.t < 500 && !paint.on && !bp.on) {
     const additive = e.ctrlKey || e.metaKey;
     const [x, y] = local(e);
+    if (e.pointerType === 'touch') {   // double-tap: focus (browsers don't reliably send dblclick for touch)
+      const now = performance.now();
+      if (lastTap && now - lastTap.t < 350 && Math.hypot(x - lastTap.x, y - lastTap.y) < 30) { lastTap = null; drag = null; dblAt(x, y); return; }
+      lastTap = { t: now, x, y };
+    }
     pick(x, y).then((r) => {
       if (r === undefined) return;
       if (!r) { if (!additive) select(null); return; }
@@ -2383,20 +2727,21 @@ function endPointer(e) {
     });
   }
   if (!pointers.size) drag = null;
+  else if (drag && pointers.size === 1) { const [p] = pointers.values(); drag.x = p.x; drag.y = p.y; drag.painting = false; }   // pinch -> one finger: no jump
   lastPinch = null;
 }
 canvas.addEventListener('pointerup', endPointer);
 canvas.addEventListener('pointercancel', endPointer);
 canvas.addEventListener('pointerleave', () => { if (!pointers.size) { tip.style.display = 'none'; setHoverMesh(-1); if (bp.on) bpRing(null); } });
-canvas.addEventListener('dblclick', (e) => {
+canvas.addEventListener('dblclick', (e) => { if (lastPointerType !== 'touch') dblAt(...local(e)); });
+function dblAt(x, y) {
   if (paint.on || bp.on) return;
-  const [x, y] = local(e);
   pick(x, y).then((r) => {
     if (r === undefined) return;
     if (r) { if (!sel || !selMask[r.id]) selectMesh(r.id); focusIds(sel.ids); }
     else resetView();
   });
-});
+}
 // Hover = CPU lookup in the full-view pick snapshot (one GPU pass + async readback per camera pose, shared with
 // drawing). The first move after the camera stops requests the snapshot; every later move is answered instantly.
 let lastHoverPoint = null, hoverReq = null;
@@ -2453,7 +2798,7 @@ function pinch() {
   const [a, b] = [...pointers.values()];
   const cx = (a.x + b.x) / 2, cy = (a.y + b.y) / 2, d = Math.hypot(a.x - b.x, a.y - b.y);
   if (lastPinch) {
-    panBy(cx - lastPinch.cx, cy - lastPinch.cy);
+    if (paint.on || bp.on) orbitBy(cx - lastPinch.cx, cy - lastPinch.cy); else panBy(cx - lastPinch.cx, cy - lastPinch.cy);
     if (d > 0 && lastPinch.d > 0) zoomAt(cx, cy, lastPinch.d / d);
   }
   lastPinch = { cx, cy, d };
@@ -2478,7 +2823,7 @@ window.addEventListener('keydown', (e) => {
   else if (k === 'e' && bp.on) setBpMode(!bp.erase, !bp.erase);
   else if (k === 'd') setPaintMode(!(paint.on && !paint.erase), false);
   else if (k === 'e') setPaintMode(!(paint.on && paint.erase), true);
-  else if (k === 'f') focusOrRecall();
+  else if (k === 'f') focusSubject();
   else if (k === 'h' && e.shiftKey) { if (hiddenList.length) unhide(hiddenList[hiddenList.length - 1]); }
   else if (k === 'h' || k === 'delete' || k === 'backspace') hideSel();
   else if (k === 'arrowleft') { e.preventDefault(); selectSibling(-1); }
@@ -2489,7 +2834,8 @@ window.addEventListener('keydown', (e) => {
   else if (k === ']') $('#tRight').click();
   else if (k === 'i' && sel) $('#aIso').click();
   else if (k === 'x' && sel) $('#aXray').click();
-  else if (k === 'u') unhideSel();   // unhide just the (hidden) selection
+  else if (k === 'u') unhideSel();
+  else if (k === 'c') setClip({ on: !clip.on });   // unhide just the (hidden) selection
   else if (k === 'a') showAll();
   else if (k === 't') toggleTheme();
   else if (k === 'r') resetView();
@@ -2498,7 +2844,6 @@ window.addEventListener('keydown', (e) => {
   else if (k === '3') setView('left'); else if (k === '4') setView('right'); else if (k === '5') setView('top');
 });
 window.addEventListener('resize', requestRender);
-canvas.addEventListener('webglcontextlost', (e) => { e.preventDefault(); fatal('WebGL context lost — reload the page.'); });
 
 // ------------------------------------------------------------------ loading
 
@@ -2523,6 +2868,13 @@ async function main() {
   gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
   gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 64, 64, gl.RGBA_INTEGER, gl.UNSIGNED_BYTE, mat);
 
+  meshes.forEach((m, i) => (explode.off[i * 4 + 3] = m.z || 0));
+  setExplode(0);   // uploads the per-part texture (depth-priority levels)
+  peelCats = PEEL.map(([, keys]) => keys.map((k) => cats.findIndex((c) => c.key === k)).filter((k) => k >= 0));
+  if (peelCats.filter((ks) => ks.length).length < 3) peelCats = [];
+  else peelCats[peelCats.length - 1] = cats.map((c, k) => k).filter((k) => !peelCats.flat().includes(k));   // the rest: bones
+  $('#peelRow').hidden = !peelCats.length;
+  $('#explodeRow').hidden = !!META.dataset.surface;   // skin painting works on the parts at rest
   TREES = META.trees;
   for (const t of TREES) makeTree(t.key, t.nodes, t.field);
   treeKey = TREES[0].key;
@@ -2531,10 +2883,12 @@ async function main() {
   renderList();
   recomputeState();
   resize();
-  const b = bodyBox();
+  const b = shownBox();
   cam.target = [(b[0] + b[3]) / 2, (b[1] + b[4]) / 2, (b[2] + b[5]) / 2];
   cam.g.target = cam.target.slice();
   focusBox(b); cam.dist = cam.g.dist; cam.rate = 18;
+  const saved = sessionStorage.getItem('anatomy-view');
+  if (saved) { sessionStorage.removeItem('anatomy-view'); try { applyViewState(JSON.parse(saved)); } catch (err) { console.warn('view restore', err); } }
 
   // load chunks in parallel, priority order, upload as they arrive
   const order = META.chunks.map((c, i) => i);   // blocks are stored in load-priority order
@@ -2582,7 +2936,7 @@ async function main() {
         got[ci] = c.bytes; done++; progress();
         if (done === META.chunks.length) resolveAll(); else next(w);
       };
-      w.postMessage({ url: new URL(DS.dir + c.file, location.href).href, vc: c.vc, vbytes: c.vbytes, ic: c.ic, ibytes: c.ibytes });
+      w.postMessage({ url: new URL(DS.dir + c.file, location.href).href, vc: c.vc, vbytes: c.vbytes, ic: c.ic, ibytes: c.ibytes, keep: lodKeep(c) });
     };
     for (let i = 0; i < Math.min(conc, queue.length); i++) next(spawn());
   });
@@ -2596,12 +2950,22 @@ async function main() {
   window.__viewer.ready = true;
   console.log('viewer ready', JSON.stringify({ loaded: timings.loaded, tris: loadedTris }));
 }
+// GPU memory: levels that would never be drawn (body paint keeps LOD0) or, on phones, that are > 70 % of the next finer
+// kept level are not decoded / uploaded; those levels draw the finer one (more triangles, never less detail).
+function lodKeep(c) {
+  const keep = c.ic.map(() => true);
+  if (META.dataset.surface) keep.fill(false, 1);
+  else if (PHONE) for (let L = 1, k = 0; L < c.ic.length; L++) { if (c.ic[L] > 0.7 * c.ic[k]) keep[L] = false; else k = L; }
+  return keep;
+}
 function upload(c, vbuf, ibufs, isz = 4) {
   const vb = gl.createBuffer();
   gl.bindBuffer(gl.ARRAY_BUFFER, vb);
   gl.bufferData(gl.ARRAY_BUFFER, vbuf, gl.STATIC_DRAW);
-  const vaos = [];
-  for (const ibuf of ibufs) {
+  const vaos = [], counts = [];
+  for (const [L, ibuf] of ibufs.entries()) {
+    if (!ibuf) { vaos.push(vaos[L - 1]); counts.push(counts[L - 1]); continue; }
+    counts.push(c.ic[L]);
     const vao = gl.createVertexArray();
     gl.bindVertexArray(vao);
     gl.bindBuffer(gl.ARRAY_BUFFER, vb);
@@ -2617,13 +2981,17 @@ function upload(c, vbuf, ibufs, isz = 4) {
     vaos.push(vao);
   }
   gl.bindVertexArray(null);
-  chunksGL.push({ vaos, counts: c.ic, itype: isz === 2 ? gl.UNSIGNED_SHORT : gl.UNSIGNED_INT, cat: c.cat, m0: c.m0, m1: c.m1, b: c.b,
-    vbase: c.vbase });
+  const ch = { vaos, counts, itype: isz === 2 ? gl.UNSIGNED_SHORT : gl.UNSIGNED_INT, cat: c.cat, m0: c.m0, m1: c.m1, b: c.b,
+    vbase: c.vbase };
+  chunkBox(ch);
+  chunksGL.push(ch);
   if (META.dataset.surface) bp.cpu.push({ c, v: new Uint16Array(vbuf), i: isz === 2 ? new Uint16Array(ibufs[0]) : new Uint32Array(ibufs[0]) });
   blockCounts();
   loadedTris += c.ic[0] / 3;
   requestRender();
 }
+
+if ('serviceWorker' in navigator && isSecureContext) navigator.serviceWorker.register('sw.js').catch((e) => console.warn('offline cache', e));
 
 // test / automation hooks
 window.__viewer = {
@@ -2645,7 +3013,7 @@ window.__viewer = {
   drawPlan: (pass = 0) => {   // debug: what drawChunks does per block for the current camera
     const P = frustumPlanes(cam.vp), need = pass === 1 ? 'nGhost' : 'nSolid';
     return { modes: Array.from(stateBytes.slice(0, NM), (x) => x & 3),
-      blocks: chunksGL.map((c) => [!c[need] ? 'empty' : boxOut(P, c.b) ? 'frustum' : 'drawn', blockLevel(c, pass === 1 ? GHOST_LOD : 1), c.m0, c.m1]) };
+      blocks: chunksGL.map((c) => [!c[need] ? 'empty' : boxOut(P, c.bx) ? 'frustum' : 'drawn', blockLevel(c, pass === 1 ? GHOST_LOD : 1), c.m0, c.m1]) };
   },
   setCatMode: (key, mode) => { const k = cats.findIndex((c) => c.key === key); catMode[k] = mode; recomputeState(); renderList(); },
   pick: (x, y) => pick(x, y),
