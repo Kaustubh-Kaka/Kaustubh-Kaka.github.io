@@ -1,0 +1,67 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Binary neutron star inspiral (WebGL2)</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; color: #ddd; font: 13px/1.4 ui-monospace, Menlo, monospace; overflow: hidden; }
+  canvas { display: block; width: 100vw; height: 100vh; cursor: grab; touch-action: none; }
+  canvas:active { cursor: grabbing; }
+  #panel { position: fixed; top: 10px; left: 10px; width: 280px; padding: 10px 12px; background: rgba(10,12,18,.78);
+           border: 1px solid #333; border-radius: 6px; backdrop-filter: blur(4px); }
+  #panel h1 { font-size: 13px; margin: 0 0 6px; color: #fff; }
+  #panel label { display: flex; justify-content: space-between; align-items: center; margin: 4px 0; gap: 8px; }
+  #panel input[type=range] { width: 140px; }
+  #panel select { background: #1c2230; color: #ddd; border: 1px solid #445; font: inherit; }
+  #panel button { background: #1c2230; color: #ddd; border: 1px solid #445; border-radius: 4px; padding: 3px 8px; cursor: pointer; font: inherit; }
+  #panel button:hover { background: #2a3245; }
+  .row { display: flex; gap: 6px; margin: 6px 0; flex-wrap: wrap; }
+  #readout { margin-top: 8px; padding-top: 6px; border-top: 1px solid #333; white-space: pre; color: #bfe; }
+  #note { margin-top: 6px; color: #888; font-size: 11px; }
+  #err { position: fixed; bottom: 10px; left: 10px; right: 10px; color: #f88; white-space: pre-wrap; display: none;
+         background: rgba(40,0,0,.85); padding: 8px; border: 1px solid #a44; }
+  #hide { position: fixed; top: 10px; right: 10px; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="panel">
+  <h1>Binary neutron star inspiral</h1>
+  <div class="row">
+    <button id="play">Pause</button>
+    <button data-cam="close">Close</button>
+    <button data-cam="waves">Waves</button>
+    <button data-cam="top">Top</button>
+  </div>
+  <label>time <input id="time" type="range" min="0" max="1" step="0.0005" value="0"></label>
+  <label>speed <input id="speed" type="range" min="-2" max="1" step="0.01" value="0"><span id="speedv"></span></label>
+  <label>wave height <input id="amp" type="range" min="0" max="3" step="0.01" value="1"></label>
+  <label>exposure <input id="exposure" type="range" min="-3" max="3" step="0.05" value="0"></label>
+  <label>resolution <input id="scale" type="range" min="0.25" max="2" step="0.05" value="1"><span id="scalev"></span></label>
+  <label>lensing <select id="lensMode">
+    <option value="2" selected>traced (accurate)</option><option value="1">thin lens (fast)</option><option value="0">off</option>
+  </select></label>
+  <label>anti-aliasing <select id="aa">
+    <option value="1" selected>1 ray/px</option><option value="2">2 rays/px</option><option value="4">4 rays/px</option>
+  </select></label>
+  <div class="row">
+    <label><input id="moving" type="checkbox" checked> moving stars</label>
+    <label title="trace a 4x coarser grid, interpolate smooth regions"><input id="adaptive" type="checkbox" checked> adaptive</label>
+    <label><input id="plane" type="checkbox" checked> GW plane</label>
+    <label><input id="grid" type="checkbox" checked> grid</label>
+    <label><input id="tides" type="checkbox" checked> tides</label>
+  </div>
+  <div id="readout"></div>
+  <div id="note">drag: orbit · wheel: zoom · space: play/pause · 1/2/3: cameras · h: hide panel<br>
+    Paused + still: image refines (64 jittered frames).<br>
+    moving stars: retarded positions (traced mode) + Doppler.<br>
+    adaptive: coarse grid + per-pixel trace only at edges (traced mode).<br>
+    Wave height and playback speed are visual. Physics: TaylorF2 3.5PN + tides; stops at contact.<br>
+    Sky: NASA/Goddard SVS Deep Star Maps 2020.</div>
+</div>
+<div id="err"></div>
+<img id="sky" src="data/sky.jpg" alt="" style="display:none">
+<script src="data/scene.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

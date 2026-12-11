@@ -334,6 +334,10 @@ function renderMainContent() {
     document.querySelector("#content-area").innerHTML = document.querySelector(
       "#anatomy-content"
     ).innerHTML;
+  } else if (contentID == "lensing") {
+    document.querySelector("#content-area").innerHTML = document.querySelector(
+      "#lensing-content"
+    ).innerHTML;
   }
 }
 

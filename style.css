@@ -9,7 +9,7 @@
     display: grid;
     grid-template-columns: repeat(1fr 10px,10);
     grid-template-rows: 1fr;
-    grid-template-areas: "logo empty empty empty empty empty empty anatomy blog animation";
+    grid-template-areas: "logo empty empty empty empty empty lensing anatomy blog animation";
 }
 
 .navitem{

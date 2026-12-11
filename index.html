@@ -51,6 +51,16 @@
         style="display: block; width: 100%; height: calc(100vh - 75px); border: none;"
       ></iframe>
     </template>
+    <template id="lensing-content">
+      <iframe
+        id="lensing-frame"
+        src="./lensing/index.html"
+        title="Lensing viewer"
+        allow="fullscreen"
+        allowfullscreen
+        style="display: block; width: 100%; height: calc(100vh - 75px); border: none;"
+      ></iframe>
+    </template>
     <div>
       <div id="topnav">
         <button
@@ -60,6 +70,14 @@
           data-content="logo"
         >
           (placeholder)
+        </button>
+        <button
+          style="grid-area: lensing;"
+          class="navitem"
+          id="lensing"
+          data-content="lensing"
+        >
+          Lensing
         </button>
         <button
           style="grid-area: anatomy;"
