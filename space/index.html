@@ -1,0 +1,112 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Space</title>
+    <style>
+      * {
+        margin: 0;
+        padding: 0;
+      }
+      html,
+      body {
+        height: 100%;
+        overflow: hidden;
+        background: #000;
+      }
+      iframe {
+        position: absolute;
+        inset: 0;
+        display: block;
+        width: 100%;
+        height: 100%;
+        border: none;
+      }
+      /* floats over the demo, top centre: both demos keep that spot free */
+      #toggle {
+        position: absolute;
+        top: 12px;
+        left: 50%;
+        transform: translateX(-50%);
+        z-index: 1;
+        display: flex;
+        gap: 2px;
+        padding: 3px;
+        background: rgba(11, 14, 20, 0.88);
+        border: 1px solid rgba(255, 255, 255, 0.12);
+        border-radius: 6px;
+        backdrop-filter: blur(6px);
+        -webkit-backdrop-filter: blur(6px);
+        font: 13px/1.4 -apple-system, "Segoe UI", Roboto, Helvetica, Arial,
+          sans-serif;
+        -webkit-user-select: none;
+        user-select: none;
+      }
+      #toggle button {
+        font: inherit;
+        color: #8b93a3;
+        background: transparent;
+        border: none;
+        border-radius: 4px;
+        padding: 4px 12px;
+        cursor: pointer;
+        white-space: nowrap;
+      }
+      #toggle button:hover {
+        color: #e6e9ef;
+      }
+      #toggle button.on {
+        color: #e6e9ef;
+        background: rgba(138, 180, 248, 0.16);
+      }
+    </style>
+  </head>
+  <body>
+    <div id="toggle">
+      <button data-demo="solar">Solar system</button>
+      <button data-demo="neutron">Neutron stars</button>
+    </div>
+    <script>
+      // One demo at a time: switching replaces the iframe, so the other demo's
+      // WebGL context is released and no history entries pile up.
+      const DEMOS = {
+        solar: { src: "../solar/index.html", title: "Solar system explorer" },
+        neutron: { src: "../lensing/index.html", title: "Lensing viewer" },
+      };
+      const buttons = document.querySelectorAll("#toggle button");
+      let frame = null;
+
+      function show(name) {
+        if (!DEMOS[name]) name = "solar";
+        for (const b of buttons) b.classList.toggle("on", b.dataset.demo === name);
+        if (frame && frame.dataset.demo === name) {
+          frame.focus(); // keep the demo's keyboard shortcuts working
+          return;
+        }
+        if (frame) frame.remove();
+        frame = document.createElement("iframe");
+        frame.dataset.demo = name;
+        frame.src = DEMOS[name].src;
+        frame.title = DEMOS[name].title;
+        frame.allow = "fullscreen";
+        frame.allowFullscreen = true;
+        frame.addEventListener("load", () => frame.focus());
+        document.body.appendChild(frame);
+        history.replaceState(null, "", "#" + name);
+        try {
+          localStorage.setItem("space-demo", name);
+        } catch (e) {}
+      }
+
+      for (const b of buttons) b.addEventListener("click", () => show(b.dataset.demo));
+
+      let start = location.hash.slice(1);
+      if (!DEMOS[start]) {
+        try {
+          start = localStorage.getItem("space-demo");
+        } catch (e) {}
+      }
+      show(start);
+    </script>
+  </body>
+</html>

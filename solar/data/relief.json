@@ -1,0 +1,32 @@
+{
+ "smax": 0.6,
+ "moon": {
+  "tex": "tex/moon_relief.jpg",
+  "hmin": -8.954962890625,
+  "hmax": 10.5641318359375,
+  "hor": [
+   "tex/moon_hor0.webp",
+   "tex/moon_hor1.webp",
+   "tex/moon_hor2.webp",
+   "tex/moon_hor3.webp",
+   "tex/moon_hor4.webp",
+   "tex/moon_hor5.webp"
+  ]
+ },
+ "mars": {
+  "tex": "tex/mars_relief.jpg",
+  "hmin": -8.1438154296875,
+  "hmax": 21.15358984375,
+  "hor": [
+   "tex/mars_hor0.webp",
+   "tex/mars_hor1.webp",
+   "tex/mars_hor2.webp",
+   "tex/mars_hor3.webp",
+   "tex/mars_hor4.webp",
+   "tex/mars_hor5.webp"
+  ]
+ },
+ "hor_min": -10.0,
+ "hor_span": 50.0,
+ "ndir": 16
+}
